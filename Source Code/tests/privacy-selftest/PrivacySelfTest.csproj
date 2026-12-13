@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <AssemblyName>PrivacySelfTest</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\DesktopPrivacy.cs" Link="DesktopPrivacy.cs" />
+    <Compile Include="..\..\DesktopProtection.cs" Link="DesktopProtection.cs" />
+    <Compile Include="..\..\DesktopServices.cs" Link="DesktopServices.cs" />
+  </ItemGroup>
+</Project>

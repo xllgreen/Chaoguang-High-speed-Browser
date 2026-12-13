@@ -1,24 +1,200 @@
-# 晁光高速双核浏览器Chaoguang High-speed Browser
+# 晁光高速浏览器 Chaoguang High-speed Browser
 
-1.“小巧简洁”：去除不需要的冗余，回归本初的美好，安装包短小精悍，安装完成后仅仅占用硬盘55.3MB
+**中文** · [English](#english)
 
-2.“双核加持”：采用Google的目前最新的Chromium119.0.0内核为主，微软Microsoft推出的edge为辅，HTML5 Test分达420分，Basemark Web3.0
+基于 WinUI 3 + WebView2 的 Windows 桌面浏览器：本地优先、开源免费，内置广告/跟踪拦截、密码保险库、容器多账号、稍后读与本地知识库、鼠标手势/超级拖拽、局域网快传与 WebDAV 同步等功能。
 
-3.“开源全球”：个人开发者与微软Github合作，完全开源，永久免费。
+- 代码仓库：[GitHub](https://github.com/xllgreen/Chaoguang-High-speed-Browser) · [Gitee](https://gitee.com/xll04/chaoguang-high-speed-browser)
+- 隐私政策：<https://blog.medicalstu.cn/PrivacyPolicy.html>
+- 使用条款：<https://blog.medicalstu.cn/TermsOfUse.html>
+- 问题反馈 / 功能建议：[GitHub Issues](https://github.com/xllgreen/Chaoguang-High-speed-Browser/issues) · [Gitee Issues](https://gitee.com/xll04/chaoguang-high-speed-browser/issues)
 
-4.“隐私保护”：无多余权限，仅仅调用网络权限、访问服务器权限（用户调用）、蓝牙权限、麦克风权限、网络摄像头权限、位置权限，其余权限无权调用，所有数据保存在本地，不会上传到云端，最大程度保护隐私。
+> 当前为 **v1.0.0 预发布**阶段。GitHub / Gitee 的正式 Release 尚未发布，因此应用内“检查更新”提示“暂无公开正式版本”属于正常现象。
 
-5.“丝滑界面”：采用FluentUI,增加亚克力通透感风格，完美契合Windows11，采用开源的中国华为自研系统Harmony OS的Harmony OS Sans，遥遥领先
+---
 
-6.“内存低效”：降低内存占用仅为30M左右，急速启动，关闭后后台无进程
+## 功能特性
 
-开发者：XLL小绿绿
+### 浏览与效率
 
-#Chaoguang High speed Browser
-1. "Compact and concise": Remove unnecessary redundancy and return to the original beauty. The installation package is short and concise, and after installation, it only occupies 55.3MB of hard drive
-2. "Dual Core Boost": Mainly using Google's latest Chromium119.0.0 kernel, supplemented by Microsoft's Edge, with HTML5 Test score of 420 and Baseline Web3.0
-3. "Open Source Global": Individual developers collaborate with Microsoft Github, fully open source, permanently free.
-4. "Privacy protection": No extra permissions, only access network permissions, access server permissions (user access), Bluetooth permissions, microphone permissions, network camera permissions, and location permissions are called, and other permissions are not authorized to be called. All data is saved locally and will not be uploaded to the cloud, maximizing privacy protection.
-5. "Smooth Interface": Adopting FluentUI, adding acrylic transparency style, perfectly fitting Windows 11, using the open-source Chinese Huawei self-developed system Harmony OS's Harmony OS Sans, far ahead
-6. "Memory inefficiency": reduces memory usage to only about 30M, quickly starts, and there are no processes in the background after shutdown
-Developer: XLL Little Green
+- **多标签**：拖拽排序与分离、标签悬停预览、标签搜索、当前页静音、画中画。
+- **地址栏与建议**：合并书签、历史、搜索记录，并提供百度联想词；左侧站点信息按钮区分安全连接 / 危险连接。
+- **阅读与查找**：阅读模式、页内悬浮查找条、整页或视口截图与标注、完全离线的本地 OCR（Windows.Media.Ocr）。
+- **页面增强**：网页字体大小、按站点记忆缩放、强制深色（始终或按时间段）、HTTPS 升级、安全 DNS（DoH，默认阿里 DNS）。
+- **新标签与历史**：内置快速拨号新标签页、完整历史页、收藏栏、搜索记录、主页按钮。
+- **下载**：非模态下载气泡与完成通知、下载中心弹窗；支持多线程分块加速（服务器支持 Range 时 8 路并行，否则自动回退单线程），可暂停 / 恢复 / 取消。
+
+### 隐私与安全
+
+- **广告 / 跟踪拦截**：内置域名与 URL 路径规则，默认开启，可在“设置 → 隐私与安全”开关；提供最近拦截记录与累计保护报告。它是浏览器自带的基础过滤，不是第三方扩展或订阅规则引擎。
+- **隐私窗口**：独立窗口，标题栏、徽标与配色与普通窗口明显区分。
+- **密码保险库**：AES-GCM + PBKDF2 加密；支持主密码与 Windows Hello；可导出 / 导入非明文的加密二进制 `.xll`，支持从 Edge / Chrome 的 CSV 导入；登录表单保存提示、保险库解锁后自动填充、强密码生成器。
+- **浏览数据**：按时间范围清除历史、Cookie 与缓存；Cookie 策略可选“不阻止 / 仅阻止第三方 / 阻止所有”（“阻止所有”为每次导航后尽力清除）。
+- **错误报告**：未配置令牌时仅保存在本地 `error-reports/`；只有显式配置 GitHub / Gitee 令牌后才会上传为 Issue。
+
+### 知识、同步与多账号
+
+- **稍后读 + 本地全文知识库**：抽取正文保存，支持标题 / 正文 / 网址全文搜索与内置阅读器（`read-later.json`）。
+- **容器标签**：多账号隔离，每个容器使用独立的 WebView2 环境与用户数据目录，并以彩色圆点标识。
+- **无账号同步**：通过 WebDAV（坚果云等，使用“应用密码”而非登录密码）上传 / 下载配置包（偏好、书签、搜索历史）。
+- **局域网快传**：同一 Wi-Fi 下用手机浏览器或扫码访问本机临时站点，手机与电脑互传文件，无需账号或公网服务器。
+- **鼠标手势 + 超级拖拽 + 标签悬停预览**：右键手势前进 / 后退 / 滚动，拖拽链接或搜索词在新标签打开；可在“更多”菜单查看说明与开关。
+- **AI 侧边助手**：兼容 OpenAI 接口；首次启动可选择配置，可随时关闭或在设置中修改；未填写接口地址与密钥时不会启用，浏览器本身不内置任何密钥。
+
+### 更新与配置
+
+- 自动 / 手动检查更新，与 GitHub、Gitee Release 对齐；`.exe` / `.msi` 可直接安装，`.zip` 等下载后手动覆盖。
+- 配置导入 / 导出为 JSON bundle（偏好、书签、搜索历史），WebDAV 下载的配置也复用同一套还原逻辑。
+
+---
+
+## 下载与安装
+
+- 发布版为 **win-x64 自包含**包：已内置 .NET 8 与 Windows App Runtime，目标机器无需单独安装这两个运行时。
+- 需要 **WebView2 Runtime**：Windows 11 自带，较新的 Windows 10 通常也已内置；缺失时需按微软提示安装。
+- 解压发布文件夹后运行 `Edge18.Desktop.exe` 即可，用户数据保存在本地（见下文“数据与隐私”）。
+
+---
+
+## 从源码构建
+
+### 环境要求
+
+- Windows 10（19041）或更高版本 / Windows 11，x64。
+- Visual Studio 2026（含“.NET 桌面开发”与 Windows 应用 SDK / WinUI 相关组件），或安装 .NET 8 SDK + Windows App SDK。
+- WebView2 Runtime。
+
+### Visual Studio
+
+1. 打开 `Source Code/ChaoguangBrowser.sln`。
+   - 注意：**不是** `Source Code/legacy-uwp/` 里的旧解决方案，那是早期 UWP 工程的归档，仅作参考。
+2. 选择 `Debug` / `Release` 与平台 `win-x64`，将 `Edge18.Desktop` 设为启动项目运行。
+
+### 命令行
+
+在仓库根目录执行：
+
+```powershell
+# 调试构建
+dotnet build "Source Code/Edge18.Desktop.csproj" -c Debug
+
+# 自包含发布（使用内置发布配置文件）
+dotnet publish "Source Code/Edge18.Desktop.csproj" -c Release `
+  -p:PublishProfile=ChaoguangBrowser-win-x64
+```
+
+发布产物位于 `Source Code/bin/Publish/ChaoguangBrowser-win-x64/`，将整个文件夹压缩分发即可。
+
+### 工程约定
+
+- 工程设置了 `EnableDefaultItems=false`：**新增 `.cs` / `.xaml` 文件必须在 `Edge18.Desktop.csproj` 中显式添加** `<Compile Include>` 或 `<Page Include>`，否则不会参与编译。
+- 功能按 `partial class MainWindow` 拆分在多个 `Desktop*.cs` 文件中；主窗口布局为 `DesktopMainWindow.xaml`，主逻辑在 `DesktopMainWindow.xaml.cs` 与 `DesktopMainWindow.Features.cs`。
+- 当前桌面版是 WinUI 3 + WebView2（Chromium 内核）的单内核架构；`legacy-uwp/` 是旧 UWP 版本归档，旧工程可能无法直接构建。
+
+---
+
+## 测试
+
+测试位于 `Source Code/tests/`：
+
+- **UI 自动化**（PowerShell + UIAutomation）：`ui-smoke`、`ui-toolbar-buttons`、`ui-settings-homepage`、`ui-about-update`、`ui-privacy-vault`、`ui-adblock-blocking`、`ui-extension-import`、`ui-picker-probe`。
+- **控制台自测**：`privacy-selftest`（广告 / 跟踪规则）、`vault-selftest`（密码保险库）。
+
+注意事项：
+
+- 请使用 Windows PowerShell 5.1；包含中文的 `.ps1` 脚本需要 UTF-8 BOM（仓库内脚本已带 BOM），否则中文可能被按 GBK 误读。
+- `ui-adblock-blocking.ps1` 依赖本机 `python` 启动本地测试 HTTP 服务。
+- UI 测试会启动并强制结束浏览器与 `msedgewebview2` 进程，并使用 / 播种真实数据目录 `%LOCALAPPDATA%\ChaoguangHighSpeedBrowser`（部分脚本会清空或改写配置）。**运行前请先关闭正在使用的浏览器窗口。**
+- `ui-smoke` 的“首次运行向导”用例存在已知的自动化时序 / 元素过期竞态，可能误报失败；绕过向导直接播种配置的阶段及其余测试通常正常。这是测试脚本的时序问题，不代表产品功能回归。
+
+---
+
+## 数据与隐私
+
+- 浏览器本地优先，用户数据目录为：
+
+  ```text
+  %LOCALAPPDATA%\ChaoguangHighSpeedBrowser
+  ```
+
+  主要文件 / 子目录包括：`preferences.json`、`bookmarks.json`、`history.json`、`search-history.json`、`read-later.json`、`gestures.json`、`containers.json`、`sync.json`、`protection-stats.json`、`containers\{id}\`（各容器独立 profile）、`newtab\`、`logs\`、`error-reports\` 等。
+
+- 默认不向云端上传浏览数据。只有在用户主动使用或配置相关功能时才会联网：WebDAV 同步、局域网快传（仅本地网络 / 本机临时服务）、AI 助手（用户自填接口地址与密钥）、更新检查、错误报告（需令牌才上传 Issue，否则仅本地保存）。
+- 密码保险库及其 `.xll` 导出为加密二进制；而 WebDAV 密码、AI 接口密钥等保存在本机 JSON 配置中，请勿将含密钥的配置文件分享给他人。
+- 摄像头、麦克风、位置等是网站通过 WebView2 请求的系统权限，浏览器自身不主动采集；可在网站请求时拒绝，或在 Windows 隐私设置中统一管理。
+- 更多细节见[隐私政策](https://blog.medicalstu.cn/PrivacyPolicy.html)与[使用条款](https://blog.medicalstu.cn/TermsOfUse.html)。
+
+---
+
+## 已知限制
+
+- 正式 Release 与在线更新源尚未发布；更新检查在无公开版本时会给出友好提示。
+- 广告 / 跟踪拦截为内置基础规则集，不支持订阅第三方过滤列表、不做页面元素隐藏，暂不提供用户自定义黑白名单。
+- 以下能力已完成编译与逻辑实现，但建议在真实环境再验证：局域网快传（手机同 Wi-Fi 与防火墙放行）、WebDAV（坚果云需应用密码且远程目录已存在）、OCR 中文语言包、容器 Cookie 隔离、页面内鼠标手势与超级拖拽。
+- Windows Hello 在未打包（unpackaged）桌面应用中可能不可用，会自动回退到主密码；“阻止所有 Cookie”为每次导航后尽力清除。
+
+---
+
+## 作者与许可
+
+开发者：XLL小绿绿（GitHub `xllgreen` / Gitee `xll04`）。本项目完全开源、永久免费，基于微软开源的 WinUI 3、Windows App SDK 与 WebView2 等技术构建，并以 [MIT 许可证](LICENSE) 发布。
+
+---
+
+<a id="english"></a>
+
+# Chaoguang High-speed Browser
+
+[中文](#晁光高速浏览器-chaoguang-high-speed-browser) · **English**
+
+A local-first, open-source Windows desktop browser built with WinUI 3 + WebView2. It includes built-in ad/tracker blocking, an encrypted password vault, container tabs for multi-account isolation, a read-later library, mouse gestures and super drag-and-drop, LAN file transfer, and WebDAV sync.
+
+- Repositories: [GitHub](https://github.com/xllgreen/Chaoguang-High-speed-Browser) · [Gitee](https://gitee.com/xll04/chaoguang-high-speed-browser)
+- Privacy policy: <https://blog.medicalstu.cn/PrivacyPolicy.html>
+- Terms of use: <https://blog.medicalstu.cn/TermsOfUse.html>
+
+> Status: **v1.0.0 pre-release**. No official GitHub/Gitee Release has been published yet, so the in-app updater may report that no public release is available.
+
+## Features
+
+- **Browsing**: multi-tab with drag reordering, tab hover preview, tab search, mute, picture-in-picture; smart address-bar suggestions (bookmarks/history/search plus Baidu suggestions); site-info security icon; reading mode; in-page find bar; full-page/viewport screenshots with annotation and offline OCR; font size, per-site zoom, forced dark mode (always or scheduled), HTTPS upgrades, and secure DNS (DoH).
+- **Downloads**: non-modal download bubble with completion notifications and a download-center dialog; multi-threaded chunked acceleration (8 parallel ranges when the server supports them, with automatic single-stream fallback), plus pause/resume/cancel.
+- **Privacy & security**: built-in ad/tracker blocking using local domain and URL-path rules (enabled by default; not a third-party extension or subscription engine), block log and protection report; distinct privacy windows; AES-GCM + PBKDF2 password vault with master password / Windows Hello, encrypted non-plaintext `.xll` export/import, Edge/Chrome CSV import, autofill and a strong-password generator; clear browsing data by time range and cookie policies; error reports stay local unless an upload token is configured.
+- **Knowledge, sync & accounts**: read-later with local full-text search and reader view; container tabs with an isolated WebView2 environment and profile directory per container; account-free config sync over WebDAV (e.g. Jianguoyun, using an app password); LAN quick transfer via a temporary local web site and QR code for phone/PC file exchange; mouse gestures, super drag-and-drop, and tab hover preview; optional AI side assistant using an OpenAI-compatible endpoint (disabled and sends nothing until configured; no built-in API key).
+- **Updates & config**: update checks aligned with GitHub/Gitee Releases; `.exe`/`.msi` install directly while `.zip` packages are updated manually; JSON config import/export.
+
+## Install
+
+The release is a self-contained **win-x64** package: .NET 8 and the Windows App Runtime are bundled, but the **WebView2 Runtime** is required (included in Windows 11 and recent Windows 10). Extract the published folder and run `Edge18.Desktop.exe`.
+
+## Build from source
+
+Requirements: Windows 10 19041+ / Windows 11 x64, Visual Studio 2026 with .NET desktop and Windows App SDK/WinUI workloads (or the .NET 8 SDK plus Windows App SDK), and the WebView2 Runtime.
+
+1. Open `Source Code/ChaoguangBrowser.sln` — **not** the legacy UWP solution under `Source Code/legacy-uwp/`, which is archived.
+2. Choose `Debug`/`Release` and `win-x64`, then run `Edge18.Desktop`.
+
+From the repository root:
+
+```powershell
+dotnet build "Source Code/Edge18.Desktop.csproj" -c Debug
+dotnet publish "Source Code/Edge18.Desktop.csproj" -c Release -p:PublishProfile=ChaoguangBrowser-win-x64
+```
+
+Because `EnableDefaultItems=false`, every new `.cs`/`.xaml` file must be registered explicitly with `<Compile Include>` / `<Page Include>` in `Edge18.Desktop.csproj`. The current desktop app is a single WebView2 (Chromium) kernel; `legacy-uwp/` is the old UWP codebase kept for reference only.
+
+## Tests
+
+UI automation (`ui-*.ps1`, PowerShell 5.1 + UIAutomation) and console self-tests (`privacy-selftest`, `vault-selftest`) live in `Source Code/tests/`. Chinese `.ps1` files must be UTF-8 with BOM; `ui-adblock-blocking.ps1` requires local `python`. UI tests launch and force-kill the browser and use/seed the real data folder `%LOCALAPPDATA%\ChaoguangHighSpeedBrowser`, so close any running browser before running them. The first-run-wizard portion of `ui-smoke` has a known automation timing/staleness race that can produce false failures; this is a test-harness issue, not a product regression.
+
+## Data & privacy
+
+Data is stored locally in `%LOCALAPPDATA%\ChaoguangHighSpeedBrowser` (`preferences.json`, `bookmarks.json`, `history.json`, `read-later.json`, `containers.json`, `sync.json`, `protection-stats.json`, per-container profiles under `containers\{id}\`, `logs\`, `error-reports\`, etc.). Browsing data is not uploaded by default. Network features—WebDAV sync, LAN transfer, the user-configured AI endpoint, update checks, and token-gated error-report upload—only activate when you configure or use them. Vault exports (`.xll`) are encrypted binaries; WebDAV/AI secrets in local JSON config files are not encrypted, so do not share those files. See the privacy policy and terms of use for details.
+
+## Known limitations
+
+No official Release/update feed is live yet. Ad/tracker blocking is a built-in basic rule set without third-party filter-list subscriptions, element hiding, or custom allow/block lists. LAN transfer, WebDAV, OCR language packs, container cookie isolation, and in-page gestures/super-drag are implemented at the compile/logic level and benefit from real-world verification. Windows Hello may be unavailable in unpackaged desktop apps (the app falls back to the master password), and “block all cookies” is enforced on a best-effort basis after navigation.
+
+## Author
+
+XLL小绿绿 (GitHub `xllgreen` / Gitee `xll04`). Open source and free of charge; built with Microsoft open-source technologies including WinUI 3, the Windows App SDK, and WebView2. Licensed under the [MIT License](LICENSE).

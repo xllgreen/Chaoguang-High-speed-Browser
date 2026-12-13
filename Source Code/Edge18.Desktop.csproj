@@ -1,0 +1,59 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ApplicationDefinition Include="DesktopApp.xaml" />
+    <Page Include="DesktopMainWindow.xaml" />
+    <Compile Include="DesktopApp.xaml.cs" />
+    <Compile Include="DesktopMainWindow.xaml.cs" />
+    <Compile Include="DesktopMainWindow.Features.cs" />
+    <Compile Include="DesktopWindowExtras.cs" />
+    <Compile Include="DesktopAiAssistant.cs" />
+    <Compile Include="DesktopParallelDownloader.cs" />
+    <Compile Include="DesktopReadLater.cs" />
+    <Compile Include="DesktopGestures.cs" />
+    <Compile Include="DesktopScreenshotOcr.cs" />
+    <Compile Include="DesktopSyncLan.cs" />
+    <Compile Include="DesktopContainers.cs" />
+    <Compile Include="DesktopDownloadManager.cs" />
+    <Compile Include="DesktopServices.cs" />
+    <Compile Include="DesktopPrivacy.cs" />
+    <Compile Include="DesktopProtection.cs" />
+    <Compile Include="DesktopPasswordManager.cs" />
+    <Compile Include="DesktopDownloadPage.xaml.cs" />
+    <Page Include="DesktopDownloadPage.xaml" />
+    <None Include="app.manifest" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.250907003" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+
+  <!--
+    EnableDefaultItems=false 时，WinUI XAML 编译器生成的 .xbf 与应用 PRI
+    有时不会被自动加入发布拷贝清单，导致发布目录缺少这些文件、启动即
+    XamlParseException。发布完成后从生成目录显式补齐到 PublishDir。
+  -->
+  <Target Name="EnsureWinUIXamlAssetsPublished" AfterTargets="Publish">
+    <ItemGroup>
+      <_WinUIXamlPublish Include="$(OutDir)$(AssemblyName).pri" Condition="Exists('$(OutDir)$(AssemblyName).pri')" />
+      <_WinUIXamlPublish Include="$(OutDir)*.xbf" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WinUIXamlPublish)"
+          DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true"
+          Condition="'@(_WinUIXamlPublish)' != ''" />
+    <Message Text="已补齐 WinUI XAML 资源到发布目录: @(_WinUIXamlPublish-&gt;'%(Filename)%(Extension)', ', ')" Importance="high" />
+  </Target>
+</Project>

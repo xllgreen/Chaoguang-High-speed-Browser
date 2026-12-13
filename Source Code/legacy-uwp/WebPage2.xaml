@@ -1,0 +1,85 @@
+﻿<Page
+    x:Class="App3.WebPage2"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:muxc="using:Microsoft.UI.Xaml.Controls"
+    muxc:BackdropMaterial.ApplyToRootOrPageBackground="True">
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+        <KeyboardAccelerator Key="L" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+        <KeyboardAccelerator Key="Add" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+        <KeyboardAccelerator Key="Subtract" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+        <KeyboardAccelerator Key="Number0" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+        <KeyboardAccelerator Key="NumberPad0" Modifiers="Control" Invoked="PageShortcut_Invoked"/>
+    </Page.KeyboardAccelerators>
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="50"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Grid Name="EdgeTitleBar">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Name="Button_Back" Click="Back" AutomationProperties.Name="后退" ToolTipService.ToolTip="后退"><SymbolIcon Symbol="Back"/></Button>
+                <Button Name="Button_Forward" Click="Forward" AutomationProperties.Name="前进" ToolTipService.ToolTip="前进"><SymbolIcon Symbol="Forward"/></Button>
+                <Button Name="Button_Refresh" Click="Refresh" AutomationProperties.Name="刷新" ToolTipService.ToolTip="刷新"><SymbolIcon Symbol="Refresh"/></Button>
+            </StackPanel>
+            <TextBox Grid.Column="1" Name="LinkBox" MinWidth="80" Margin="4,0" VerticalAlignment="Center" KeyDown="LinkChanged" TextCompositionStarted="LinkIME" GotFocus="LinkToChanging" LostFocus="LinkToChanged" IsSpellCheckEnabled="False" AllowDrop="True" AutomationProperties.Name="地址或搜索，Ctrl+L"/>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Name="CollectionButton" Click="Collection" AutomationProperties.Name="收藏夹" ToolTipService.ToolTip="收藏夹">
+                    <SymbolIcon Symbol="Favorite"/>
+                    <Button.Flyout><Flyout x:Name="Collection_Flyout"/></Button.Flyout>
+                </Button>
+                <Button Name="HistoryButton" Click="History" AutomationProperties.Name="历史记录" ToolTipService.ToolTip="历史记录">
+                    <SymbolIcon Symbol="Clock"/>
+                    <Button.Flyout><Flyout x:Name="History_Flyout"/></Button.Flyout>
+                </Button>
+                <Button Name="DownloadButton" Click="Download" AutomationProperties.Name="下载" ToolTipService.ToolTip="下载"><SymbolIcon Symbol="Download"/></Button>
+                <Button Name="FullScreenButton" Click="FullScreen" AutomationProperties.Name="切换全屏" ToolTipService.ToolTip="切换全屏"><SymbolIcon Symbol="FullScreen"/></Button>
+                <Button Name="SettingsButton" Click="Settings" AutomationProperties.Name="设置" ToolTipService.ToolTip="设置"><SymbolIcon Symbol="Setting"/></Button>
+            </StackPanel>
+            <Line Name="SeparateLineLight" Stroke="{ThemeResource ApplicationForegroundThemeBrush}" X1="0" Y1="50" Y2="50" StrokeThickness="0.5" IsHitTestVisible="False"/>
+            <Line Name="SeparateLineDark" Stroke="{ThemeResource ApplicationForegroundThemeBrush}" X1="0" Y1="50" Y2="50" StrokeThickness="0.5" IsHitTestVisible="False"/>
+            <muxc:ProgressBar Name="ProgressBar" Margin="0,46,0,0" VerticalAlignment="Top" IsIndeterminate="True" AutomationProperties.Name="网页加载中"/>
+        </Grid>
+        <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" HorizontalScrollMode="Enabled">
+            <StackPanel Orientation="Horizontal" Spacing="4" Margin="4">
+                <Button Content="网页查找" Click="OpenFind_Click"/>
+                <Button Content="−" Click="ZoomOut_Click" AutomationProperties.Name="缩小网页，Ctrl+减号"/>
+                <Button x:Name="ZoomResetButton" Content="100%" Click="ZoomReset_Click" AutomationProperties.Name="重置网页缩放，Ctrl+0"/>
+                <Button Content="+" Click="ZoomIn_Click" AutomationProperties.Name="放大网页，Ctrl+加号"/>
+                <Button Content="复制当前链接" Click="CopyLink_Click"/>
+                <Button Content="二维码" Click="QrCode_Click"/>
+                <Button Content="阅读模式（文本）" Click="ReadingMode_Click"/>
+                <Button x:Name="PrintButton" Content="打印预览" Click="Print_Click"/>
+                <Button Content="系统打印" Click="SystemPrint_Click"/>
+                <Button Content="保存 PDF" Click="SavePdf_Click"/>
+            </StackPanel>
+        </ScrollViewer>
+        <StackPanel Grid.Row="2" Spacing="2" Margin="8,2">
+            <TextBlock x:Name="SecurityStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock Text="缩放仅设置页面 CSS（50%–200%），网站可覆盖；二维码编码当前页面链接。打印预览和系统打印分别打开 WebView2 预览和 Windows 系统打印机对话框。" TextWrapping="Wrap"/>
+            <TextBlock x:Name="ActionStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <StackPanel x:Name="FindBar" Grid.Row="3" Visibility="Collapsed" Margin="8" Spacing="4">
+            <TextBlock Text="文本查找（window.find）：忽略大小写、循环查找，不统计总数；会改变网页选区。跨域框架、PDF、画布和部分动态内容可能无法查找。Enter 查找下一个，Shift+Enter 查找上一个。" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <TextBox x:Name="FindTextBox" Width="220" PlaceholderText="输入查找文本" KeyDown="FindTextBox_KeyDown" AutomationProperties.Name="网页查找文本"/>
+                <Button Content="上一个" Click="FindPrevious_Click"/>
+                <Button Content="下一个" Click="FindNext_Click"/>
+                <Button Content="关闭查找" Click="CloseFind_Click"/>
+            </StackPanel>
+        </StackPanel>
+        <Grid Name="NewTabPage" Grid.Row="4">
+            <TextBox Name="SearchBox" Height="48" FontSize="25" HorizontalAlignment="Stretch" VerticalAlignment="Top" Margin="40,80,40,0" KeyDown="SearchChanged" IsSpellCheckEnabled="True" PlaceholderText="搜索网络" AllowDrop="True" AutomationProperties.Name="搜索网络"/>
+        </Grid>
+        <muxc:WebView2 Grid.Row="4" x:Name="EdgeWebView" VerticalAlignment="Stretch" HorizontalAlignment="Stretch" CoreWebView2Initialized="EdgeWebView_CoreWebView2Initialized" Source="about:blank" Loaded="EdgeWebView_Loaded" AutomationProperties.Name="网页内容"/>
+    </Grid>
+</Page>

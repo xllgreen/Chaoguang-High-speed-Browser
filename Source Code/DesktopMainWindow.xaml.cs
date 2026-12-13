@@ -1,0 +1,2648 @@
+﻿using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.Web.WebView2.Core;
+using System.IO.Compression;
+using System.Text.Json;
+using Windows.Storage.Pickers;
+using WinRT.Interop;
+using QRCoder;
+
+namespace Edge18.Desktop;
+
+public sealed partial class MainWindow : Window
+{
+    private CoreWebView2Environment environment;
+    public const string AppVersion = AppInfo.Version;
+    private const string DefaultHomepage = "https://www.baidu.com/";
+    private const string DefaultSearchUrl = "https://www.baidu.com/s?wd=";
+    private readonly string appDataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChaoguangHighSpeedBrowser");
+    private readonly string profilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChaoguangHighSpeedBrowser", "WebView2");
+    private readonly List<BrowserTab> browserTabs = new();
+    private readonly List<BookmarkItem> bookmarks = new();
+    private readonly List<HistoryItem> history = new();
+    private readonly List<string> searchQueries = new();
+    private bool initializing;
+    private bool extensionBarSeeded;
+    private readonly Stack<ClosedTabItem> closedTabs = new();
+    private sealed class ClosedTabItem
+    {
+        public string Url { get; set; }
+        public string Title { get; set; }
+        public bool Pinned { get; set; }
+    }
+    private static readonly SemaphoreSlim dataWriteGate = new(1, 1);
+    private bool addressEditing;
+    private int zoomPercent = 100;
+    private AppPreferences preferences = new();
+    private string SearchUrl => preferences.SearchUrl;
+    private ExtensionRecord NewTabOverrideRecord => preferences.NewTabMode == "extension"
+        ? preferences.ExtensionRecords?.FirstOrDefault(record => record.Id == preferences.NewTabOverrideId && record.Enabled && !string.IsNullOrWhiteSpace(record.NewTabPage))
+        : null;
+    private const string BuiltinNewTabUrl = "https://cg.newtab/index.html";
+    private string NewTabUrl => preferences.NewTabMode == "blank" ? "about:blank"
+        : preferences.NewTabMode == "builtin" ? BuiltinNewTabUrl
+        : NewTabOverrideRecord is ExtensionRecord record ? "chrome-extension://" + record.Id + "/" + record.NewTabPage.TrimStart('/')
+        : preferences.Homepage;
+    private string PreferencesPath => Path.Combine(appDataPath, "preferences.json");
+    private string WebViewProfilePath => privateMode ? Path.Combine(appDataPath, "Private", GetHashCode().ToString("X")) : profilePath;
+    public new static MainWindow Current { get; private set; }
+    private sealed class BookmarkItem { public string Title { get; set; } public string Url { get; set; } }
+    private sealed class HistoryItem { public string Title { get; set; } public string Url { get; set; } public DateTime Visited { get; set; } }
+    private sealed class ShortcutDefinition
+    {
+        public int Key { get; set; }
+        public bool Ctrl { get; set; }
+        public bool Shift { get; set; }
+        public bool Alt { get; set; }
+    }
+    private sealed class AppPreferences
+    {
+        public string Homepage { get; set; } = DefaultHomepage;
+        public string SearchUrl { get; set; } = DefaultSearchUrl;
+        public int Theme { get; set; }
+        public bool ShowTabs { get; set; } = true;
+        public bool ShowStatus { get; set; } = true;
+        public bool ShowBookmarks { get; set; } = false;
+        public int FontSize { get; set; } = 1;
+        public bool AdBlockEnabled { get; set; } = true;
+        public string CookiePolicy { get; set; } = "none";
+        public bool ErrorReportUpload { get; set; } = true;
+        public bool HelloForVault { get; set; } = true;
+        public bool FindBarEnabled { get; set; } = true;
+        public bool HttpsUpgrade { get; set; } = true;
+        public bool SecureDns { get; set; } = false;
+        public string DnsTemplate { get; set; } = "https://dns.alidns.com/dns-query";
+        public bool ForceDark { get; set; } = false;
+        public string ForceDarkMode { get; set; } = "always";
+        public string ForceDarkStart { get; set; } = "19:00";
+        public string ForceDarkEnd { get; set; } = "07:00";
+        public bool PerSiteZoom { get; set; } = true;
+        public string NewTabPage { get; set; } = "homepage";
+        public Dictionary<string, double> SiteZoom { get; set; } = new();
+        public bool AskDownloadLocation { get; set; } = true;
+        public string DownloadFolder { get; set; } = "";
+        public string UpdateSource { get; set; } = "github";
+        public string UpdateFrequency { get; set; } = "monthly";
+        public DateTime? LastUpdateCheckUtc { get; set; }
+        public string StartupMode { get; set; } = "homepage";
+        public string NewTabMode { get; set; } = "homepage";
+        public string NewTabOverrideId { get; set; }
+        public bool WizardCompleted { get; set; }
+        public List<string> PinnedExtensions { get; set; } = new();
+        public List<ExtensionRecord> ExtensionRecords { get; set; } = new();
+        public Dictionary<string, ShortcutDefinition> Shortcuts { get; set; } = new();
+        public bool AiEnabled { get; set; } = false;
+        public string AiEndpoint { get; set; } = "";
+        public string AiApiKey { get; set; } = "";
+        public string AiModel { get; set; } = "gpt-4o-mini";
+    }
+    private sealed class ExtensionRecord
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Folder { get; set; }
+        public string NewTabPage { get; set; }
+        public bool Enabled { get; set; } = true;
+    }
+    private static readonly (string Id, string Name)[] ShortcutActions =
+    {
+        ("newTab", "新建标签页"), ("closeTab", "关闭标签页"), ("reopenTab", "恢复关闭的标签"),
+        ("focusAddress", "聚焦地址栏"), ("bookmark", "收藏当前页"), ("history", "历史记录"),
+        ("find", "网页查找"), ("downloads", "下载中心"), ("nextTab", "下一个标签"), ("prevTab", "上一个标签")
+    };
+    private sealed class BrowserTab
+    {
+        public string Id { get; } = Guid.NewGuid().ToString("N");
+        public string Title { get; set; } = "新标签页";
+        public string Url { get; set; } = "about:blank";
+        public bool Pinned { get; set; }
+        public bool Hibernated { get; set; }
+        public DateTime LastActiveUtc { get; set; } = DateTime.UtcNow;
+        public Microsoft.UI.Xaml.Controls.TabViewItem Item { get; set; }
+        public Microsoft.UI.Xaml.Controls.WebView2 View { get; set; }
+        public string ContainerId { get; set; }
+        public CoreWebView2Environment Env { get; set; }
+    }
+
+    private Microsoft.UI.Xaml.Controls.WebView2 Browser =>
+        (Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem)?.Tag as Microsoft.UI.Xaml.Controls.WebView2;
+
+    public MainWindow() : this(false) { }
+
+    private MainWindow(bool isPrivate)
+    {
+        privateMode = isPrivate;
+        InitializeComponent();
+        Title = isPrivate ? "晁光高速浏览器 Chaoguang High-speed Browser（隐私窗口）" : "晁光高速浏览器 Chaoguang High-speed Browser";
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        ApplyPrivateModeChrome();
+        DownloadManager.DownloadFinished += OnDownloadFinished;
+        try
+        {
+            if (MicaController.IsSupported())
+            {
+                SystemBackdrop = new MicaBackdrop();
+                RootGrid.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            }
+            else if (DesktopAcrylicController.IsSupported())
+            {
+                SystemBackdrop = new DesktopAcrylicBackdrop();
+                RootGrid.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            }
+        }
+        catch (Exception ex) { Trace("背景材质不可用：" + ex.Message); }
+        Current = this;
+        Address.Loaded += Address_Loaded;
+        Address.TextChanged += Address_TextChanged;
+        Address.GotFocus += (_, _) => { addressEditing = true; _ = RefreshSuggestionsAsync(); };
+        Address.LostFocus += (_, _) => { addressEditing = false; _ = DelayedHideSuggestionsAsync(); };
+        RootGrid.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(MainWindow_KeyDown), true);
+        Closed += (_, _) =>
+        {
+            DownloadManager.DownloadFinished -= OnDownloadFinished;
+            if (!privateMode)
+            {
+                SaveSession();
+                CrashGuard.EndSessionClean();
+            }
+            foreach (var tab in browserTabs) tab.View?.Close();
+            if (privateMode) { try { Directory.Delete(WebViewProfilePath, true); } catch { } }
+        };
+        var hibernationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Math.Clamp(HibernationIdle.TotalSeconds / 2, 2, 60)) };
+        hibernationTimer.Tick += (_, _) => HibernateIdleTabs();
+        hibernationTimer.Start();
+    }
+
+    private readonly bool privateMode;
+    private bool privateConfirmed;
+
+    private async void Address_Loaded(object sender, RoutedEventArgs e)
+    {
+        Address.Loaded -= Address_Loaded;
+        await InitializeBrowserAsync();
+    }
+
+    private async Task InitializeBrowserAsync()
+    {
+        if (initializing) return;
+        initializing = true;
+        try
+        {
+            Directory.CreateDirectory(WebViewProfilePath);
+            Directory.CreateDirectory(appDataPath);
+            LoadPreferences(); // 提前加载，以便把 HTTPS/DoH/深色等启动参数传给 WebView2
+            var options = new CoreWebView2EnvironmentOptions { AreBrowserExtensionsEnabled = !privateMode };
+            try { var args = BuildBrowserArguments(); if (!string.IsNullOrWhiteSpace(args)) options.AdditionalBrowserArguments = args; } catch (Exception ex) { AppLog.Write("STARTUP", "启动参数构建失败：" + ex.Message); }
+            environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, WebViewProfilePath, options);
+            bool uncleanExit = !privateMode && CrashGuard.BeginSession();
+            if (privateMode) { CreateTab(NewTabUrl); return; }
+            await LoadBrowserDataAsync();
+            ApplyPreferences();
+            if (!preferences.WizardCompleted) await ShowSetupWizardAsync();
+            bool recovered = false;
+            if (uncleanExit) recovered = await PromptRecoverSessionAsync();
+            if (!recovered && preferences.StartupMode == "restore") await RestoreSessionAsync();
+            if (Tabs.TabItems.Count == 0) CreateTab(preferences.Homepage);
+            ShowActiveTab();
+            SaveSession();
+            _ = RunAutomaticUpdateCheckAsync();
+        }
+        catch (Exception ex) { await ShowMessageAsync("浏览器初始化失败", ex.Message); }
+    }
+
+    private async Task RestoreSessionAsync()
+    {
+        string path = Path.Combine(appDataPath, "tab-session.json");
+        if (!File.Exists(path)) return;
+        try
+        {
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+            if (!document.RootElement.TryGetProperty("tabs", out var savedTabs) || savedTabs.ValueKind != JsonValueKind.Array) return;
+            int selected = document.RootElement.TryGetProperty("selectedIndex", out var index) ? index.GetInt32() : 0;
+            foreach (var saved in savedTabs.EnumerateArray())
+            {
+                string url = saved.TryGetProperty("url", out var address) ? address.GetString() : "about:blank";
+                string title = saved.TryGetProperty("title", out var caption) ? caption.GetString() : "新标签页";
+                bool pinned = saved.TryGetProperty("pinned", out var isPinned) && isPinned.GetBoolean();
+                var tab = CreateTab(url ?? "about:blank", false);
+                tab.Title = string.IsNullOrWhiteSpace(title) ? "新标签页" : title;
+                tab.Item.Header = tab.Title;
+                tab.Pinned = pinned;
+                tab.Item.IsClosable = !pinned;
+            }
+            if (Tabs.TabItems.Count > 0) Tabs.SelectedIndex = Math.Clamp(selected, 0, Tabs.TabItems.Count - 1);
+        }
+        catch (Exception ex) { Status.Text = "恢复标签会话失败：" + ex.Message; }
+    }
+
+    private async Task<bool> PromptRecoverSessionAsync()
+    {
+        string path = Path.Combine(appDataPath, "tab-session.json");
+        if (!File.Exists(path)) return false;
+        var urls = new List<string>();
+        try
+        {
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+            if (document.RootElement.TryGetProperty("tabs", out var tabs) && tabs.ValueKind == JsonValueKind.Array)
+                foreach (var tab in tabs.EnumerateArray())
+                {
+                    string url = tab.TryGetProperty("url", out var u) ? u.GetString() : null;
+                    string title = tab.TryGetProperty("title", out var t) ? t.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(url)) urls.Add(string.IsNullOrWhiteSpace(title) ? url : title + " — " + url);
+                }
+        }
+        catch { }
+        if (urls.Count == 0) { try { File.Delete(path); } catch { } return false; }
+
+        var panel = new StackPanel { Spacing = 8, MinWidth = 440 };
+        panel.Children.Add(new TextBlock { Text = "检测到浏览器上次未正常关闭。是否恢复之前打开的标签页？", TextWrapping = TextWrapping.Wrap });
+        var list = new StackPanel { Spacing = 2 };
+        foreach (var item in urls.Take(8)) list.Children.Add(new TextBlock { Text = "• " + item, FontSize = 12, Opacity = 0.8, TextTrimming = TextTrimming.CharacterEllipsis });
+        if (urls.Count > 8) list.Children.Add(new TextBlock { Text = "… 共 " + urls.Count + " 个标签页", FontSize = 12, Opacity = 0.6 });
+        panel.Children.Add(new ScrollViewer { Content = list, MaxHeight = 220 });
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "恢复上次会话", Content = panel, PrimaryButtonText = "恢复之前的页面", CloseButtonText = "打开主页", DefaultButton = ContentDialogButton.Primary };
+        bool restore = await dialog.ShowAsync() == ContentDialogResult.Primary;
+        AppLog.Write("SESSION", restore ? "用户选择恢复上次页面" : "用户选择不恢复上次页面");
+        if (restore)
+        {
+            await RestoreSessionAsync();
+            return Tabs.TabItems.Count > 0;
+        }
+        try { File.Delete(path); } catch { }
+        return false;
+    }
+
+    private async Task RunAutomaticUpdateCheckAsync()
+    {
+        try
+        {
+            if (privateMode) return;
+            string frequency = preferences.UpdateFrequency;
+            if (frequency == "never") return;
+            TimeSpan interval = frequency switch
+            {
+                "startup" => TimeSpan.Zero,
+                "daily" => TimeSpan.FromDays(1),
+                "monthly" => TimeSpan.FromDays(30),
+                "quarterly" => TimeSpan.FromDays(90),
+                _ => TimeSpan.FromDays(30)
+            };
+            if (preferences.LastUpdateCheckUtc.HasValue && DateTime.UtcNow - preferences.LastUpdateCheckUtc.Value < interval) return;
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            await CheckForUpdatesAsync(false);
+        }
+        catch (Exception ex) { AppLog.Write("UPDATE", "自动检查更新异常：" + ex.Message); }
+    }
+
+    private async Task CheckForUpdatesAsync(bool manual)
+    {
+        Version current = UpdateService.ParseVersion(AppVersion);
+        try
+        {
+            preferences.LastUpdateCheckUtc = DateTime.UtcNow;
+            await SavePreferencesAsync();
+            UpdateInfo info = await UpdateService.CheckAsync(preferences.UpdateSource, current);
+            if (info == null || info.Version <= current)
+            {
+                if (manual) await ShowMessageAsync("检查更新", "当前已是最新版本 v" + AppVersion + "。");
+                return;
+            }
+            string display = info.RawVersion?.TrimStart('v', 'V') ?? info.Version.ToString();
+            string body = "您有更新的版本 v" + display + " 需要更新吗？" + (string.IsNullOrWhiteSpace(info.Notes) ? "" : "\n\n" + info.Notes);
+            var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "发现新版本", Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 460 }, PrimaryButtonText = "更新", CloseButtonText = "稍后", DefaultButton = ContentDialogButton.Primary };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) { AppLog.Write("UPDATE", "用户暂不更新 v" + display); return; }
+            if (string.IsNullOrWhiteSpace(info.Url))
+            {
+                // Release 存在但没有附带可直接下载的安装包（例如仅源码或只有网页），引导到发布页。
+                if (!string.IsNullOrWhiteSpace(info.Page))
+                {
+                    await ShowMessageAsync("发现新版本 v" + display, "该版本未提供可直接自动下载的安装包，已为您打开发布页面，请在网页中下载。");
+                    try { CreateTab(info.Page); } catch { }
+                }
+                else
+                {
+                    await ShowMessageAsync("无法下载更新", "该版本没有可用的下载地址，请稍后再试，或前往项目发布页下载。");
+                }
+                return;
+            }
+            await DownloadAndInstallAsync(info);
+        }
+        catch (UpdateNotFoundException nf)
+        {
+            AppLog.Write("UPDATE", nf.Message);
+            if (manual) await ShowMessageAsync("检查更新", nf.Message + "\n当前版本 v" + AppVersion + "。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("UPDATE", "检查更新失败：" + ex.Message);
+            if (manual) await ShowMessageAsync("检查更新", "暂时无法连接" + (preferences.UpdateSource == "gitee" ? "Gitee" : "GitHub") + " 更新源（可能是网络问题、访问过于频繁被限流，或该仓库暂无公开 Release）。\n当前版本 v" + AppVersion + "。");
+        }
+    }
+
+    private async Task DownloadAndInstallAsync(UpdateInfo info)
+    {
+        var progress = new ProgressBar { Minimum = 0, Maximum = 1, Value = 0, Width = 380 };
+        var label = new TextBlock { Text = "正在下载更新包…" };
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(label); panel.Children.Add(progress);
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "正在下载更新", Content = panel };
+        _ = dialog.ShowAsync();
+        string package;
+        try
+        {
+            var reporter = new Progress<double>(value => { progress.Value = value; label.Text = "正在下载更新包… " + (value * 100).ToString("F0") + "%"; });
+            package = await UpdateService.DownloadAsync(info, reporter, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            dialog.Hide();
+            AppLog.Write("UPDATE", "下载更新失败：" + ex.Message);
+            await ShowMessageAsync("下载更新失败", ex.Message);
+            return;
+        }
+        dialog.Hide();
+        AppLog.Write("UPDATE", "更新包下载完成：" + package);
+        if (UpdateService.IsAutoInstallable(package))
+            await ShowUpdateCountdownAsync(package);
+        else
+            await ShowDownloadedPackageAsync(info, package);
+    }
+
+    /// <summary>非 exe/msi 包（如 zip 压缩包）无法静默安装：提示并打开所在文件夹，可选打开发布页，不退出浏览器。</summary>
+    private async Task ShowDownloadedPackageAsync(UpdateInfo info, string package)
+    {
+        string folder = "";
+        try { folder = System.IO.Path.GetDirectoryName(package); } catch { }
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "更新包已下载完成。该文件不是可自动运行的 exe/msi 安装程序（可能是压缩包或其他格式），请打开所在文件夹，按发布页说明解压或覆盖更新。",
+            TextWrapping = TextWrapping.Wrap, MaxWidth = 440
+        });
+        panel.Children.Add(new TextBlock { Text = package, TextWrapping = TextWrapping.Wrap, MaxWidth = 440, Opacity = 0.8 });
+        var dialog = new ContentDialog
+        {
+            XamlRoot = PageArea.XamlRoot,
+            Title = "更新包已就绪",
+            Content = panel,
+            PrimaryButtonText = "打开所在文件夹",
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        if (!string.IsNullOrWhiteSpace(info?.Page)) dialog.SecondaryButtonText = "打开发布页";
+
+        var result = await dialog.ShowAsync();
+        try
+        {
+            if (result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(folder))
+            {
+                var sf = await Windows.Storage.StorageFolder.GetFolderFromPathAsync(folder);
+                await Windows.System.Launcher.LaunchFolderAsync(sf);
+            }
+            else if (result == ContentDialogResult.Secondary && !string.IsNullOrWhiteSpace(info?.Page))
+            {
+                CreateTab(info.Page);
+            }
+        }
+        catch (Exception ex) { AppLog.Write("UPDATE", "打开下载目录失败：" + ex.Message); }
+    }
+
+    private async Task ShowUpdateCountdownAsync(string package)
+    {
+        int seconds = 60;
+        if (int.TryParse(Environment.GetEnvironmentVariable("CHAOGUANG_UPDATE_COUNTDOWN"), out int custom) && custom > 0) seconds = custom;
+        int remaining = seconds;
+        var label = new TextBlock { Text = "您已下载更新包，请提前保存好相关信息，系统将自动更新。", TextWrapping = TextWrapping.Wrap, MaxWidth = 440 };
+        var countdown = new TextBlock { Text = "系统将在 " + remaining + " 秒后自动更新并重启…", Opacity = 0.8 };
+        var bar = new ProgressBar { Minimum = 0, Maximum = seconds, Value = seconds, Width = 380 };
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(label); panel.Children.Add(countdown); panel.Children.Add(bar);
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "更新已就绪", Content = panel, PrimaryButtonText = "立即更新并重启", CloseButtonText = "稍后", DefaultButton = ContentDialogButton.Primary };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        bool installed = false;
+        void Install()
+        {
+            if (installed) return;
+            installed = true;
+            timer.Stop();
+            try
+            {
+                UpdateService.LaunchInstaller(package);
+                AppLog.Write("UPDATE", "启动更新安装：" + package);
+                if (!UpdateService.DryRun) Application.Current.Exit();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("UPDATE", "启动更新安装失败：" + ex.Message);
+                _ = ShowMessageAsync("更新安装失败", ex.Message);
+            }
+        }
+        timer.Tick += (_, _) =>
+        {
+            remaining--;
+            if (remaining <= 0) { dialog.Hide(); Install(); return; }
+            countdown.Text = "系统将在 " + remaining + " 秒后自动更新并重启…";
+            bar.Value = remaining;
+        };
+        dialog.PrimaryButtonClick += (_, args) => { args.Cancel = true; dialog.Hide(); Install(); };
+        dialog.Closed += (_, _) => timer.Stop();
+        timer.Start();
+        await dialog.ShowAsync();
+    }
+
+    private HyperlinkButton AboutLink(string text, string url)
+    {
+        var link = new HyperlinkButton { Content = text, Padding = new Thickness(0) };
+        link.Click += (_, _) =>
+        {
+            if (url.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)) _ = Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+            else CreateTab(url);
+        };
+        return link;
+    }
+
+    private static TextBlock AboutSection(string text) => new TextBlock { Text = text, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 0) };
+
+    private static StackPanel AboutRow(string label, FrameworkElement value)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(value);
+        return row;
+    }
+
+    private async Task ShowAboutAsync()
+    {
+        var root = new StackPanel { Spacing = 6, MinWidth = 480, Padding = new Thickness(4) };
+        var logoBorder = new Border
+        {
+            Width = 84,
+            Height = 84,
+            CornerRadius = new CornerRadius(22),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0, 0),
+                EndPoint = new Windows.Foundation.Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Windows.UI.Color.FromArgb(255, 47, 123, 255), Offset = 0 },
+                    new GradientStop { Color = Windows.UI.Color.FromArgb(255, 23, 195, 178), Offset = 1 }
+                }
+            }
+        };
+        logoBorder.Child = new TextBlock { Text = "晁", FontSize = 40, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        root.Children.Add(logoBorder);
+        root.Children.Add(new TextBlock { Text = "晁光高速浏览器", FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center });
+        root.Children.Add(new TextBlock { Text = "Chaoguang High-speed Browser · 版本 v" + AppVersion, FontSize = 12, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center });
+        root.Children.Add(new TextBlock { Text = "Copyright © Linwang", FontSize = 12, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center });
+        root.Children.Add(AboutRow("主页：", AboutLink("blog.medicalstu.cn", "https://blog.medicalstu.cn")));
+        root.Children.Add(AboutRow("联系我们：", AboutLink("3496646936@qq.com", "mailto:3496646936@qq.com")));
+        root.Children.Add(AboutSection("代码仓库"));
+        root.Children.Add(AboutLink("GitHub：xllgreen/Chaoguang-High-speed-Browser", "https://github.com/xllgreen/Chaoguang-High-speed-Browser"));
+        root.Children.Add(AboutLink("Gitee：xll04/chaoguang-high-speed-browser", "https://gitee.com/xll04/chaoguang-high-speed-browser"));
+        root.Children.Add(AboutSection("特别支持"));
+        root.Children.Add(AboutLink("Qoder — qoder.com", "https://qoder.com"));
+        root.Children.Add(AboutLink("华为开发者中心 — developer.huawei.com", "https://developer.huawei.com"));
+        root.Children.Add(AboutLink("Microsoft Visual Studio — visualstudio.microsoft.com", "https://visualstudio.microsoft.com"));
+        root.Children.Add(AboutSection("开源协议"));
+        var ossLead = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        ossLead.Children.Add(new TextBlock { Text = "本浏览器基于", VerticalAlignment = VerticalAlignment.Center });
+        ossLead.Children.Add(AboutLink("Chromium", "https://www.chromium.org/"));
+        ossLead.Children.Add(new TextBlock { Text = "开源项目及其他开源软件构建：", VerticalAlignment = VerticalAlignment.Center });
+        root.Children.Add(ossLead);
+        foreach (var item in new[] { "Chromium（浏览器内核，BSD 许可）", "Microsoft Edge WebView2（MIT 许可）", "Windows App SDK / WinUI 3（MIT 许可）", ".NET 8（MIT 许可）", "QRCoder（MIT 许可）" })
+            root.Children.Add(new TextBlock { Text = "• " + item, FontSize = 12, Opacity = 0.85 });
+        root.Children.Add(AboutSection("使用条款"));
+        root.Children.Add(AboutLink("使用条款（TermsOfUse.html）", "https://blog.medicalstu.cn/TermsOfUse.html"));
+        root.Children.Add(AboutSection("隐私条款"));
+        root.Children.Add(AboutLink("隐私政策（PrivacyPolicy.html）", "https://blog.medicalstu.cn/PrivacyPolicy.html"));
+        root.Children.Add(AboutSection("特别说明"));
+        root.Children.Add(new TextBlock { Text = "本项目部分使用 AI 辅助开发。", FontSize = 12, Opacity = 0.85, TextWrapping = TextWrapping.Wrap });
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "关于我们", Content = new ScrollViewer { Content = root, MaxHeight = 600 }, CloseButtonText = "关闭" };
+        await dialog.ShowAsync();
+    }
+
+    private async Task ExportConfigurationAsync()
+    {
+        try
+        {
+            var picker = new FileSavePicker { SuggestedFileName = "chaoguang-config", SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
+            picker.FileTypeChoices.Add("配置文件", new List<string> { ".json" });
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            var bundle = new
+            {
+                app = "晁光高速浏览器 Chaoguang High-speed Browser",
+                appVersion = AppVersion,
+                exportedAt = DateTime.Now,
+                preferences,
+                bookmarks,
+                searchHistory = searchQueries,
+                permissions = LoadPermissionRules()
+            };
+            await File.WriteAllTextAsync(file.Path, JsonSerializer.Serialize(bundle, new JsonSerializerOptions { WriteIndented = true }));
+            AppLog.Write("CONFIG", "导出配置到 " + file.Path);
+            Status.Text = "配置已导出：" + file.Path;
+        }
+        catch (Exception ex) { await ShowMessageAsync("导出配置失败", ex.Message); }
+    }
+
+    private async Task LoadBrowserDataAsync()
+    {
+        try
+        {
+            await DownloadManager.LoadAsync();
+            LoadPreferences();
+            string bookmarkFile = Path.Combine(appDataPath, "bookmarks.json");
+            string historyFile = Path.Combine(appDataPath, "history.json");
+            if (File.Exists(bookmarkFile)) bookmarks.AddRange(JsonSerializer.Deserialize<List<BookmarkItem>>(await File.ReadAllTextAsync(bookmarkFile)) ?? new());
+            RefreshBookmarkBar();
+            if (File.Exists(historyFile)) history.AddRange(JsonSerializer.Deserialize<List<HistoryItem>>(await File.ReadAllTextAsync(historyFile)) ?? new());
+            string searchFile = Path.Combine(appDataPath, "search-history.json");
+            if (File.Exists(searchFile)) searchQueries.AddRange((JsonSerializer.Deserialize<List<string>>(await File.ReadAllTextAsync(searchFile)) ?? new()).Where(q => !string.IsNullOrWhiteSpace(q)));
+            string closedFile = Path.Combine(appDataPath, "closed-tabs.json");
+            if (File.Exists(closedFile))
+                foreach (var item in (JsonSerializer.Deserialize<List<ClosedTabItem>>(await File.ReadAllTextAsync(closedFile)) ?? new()).Take(20).Reverse())
+                    if (item != null && (IsSafeWebUrl(item.Url) || IsExtensionUrl(item.Url) || item.Url == "about:blank")) closedTabs.Push(item);
+        }
+        catch (Exception ex) { Status.Text = "读取浏览器数据失败：" + ex.Message; }
+    }
+
+    private void LoadPreferences()
+    {
+        try
+        {
+            if (File.Exists(PreferencesPath))
+                preferences = JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(PreferencesPath)) ?? new AppPreferences();
+            else
+                preferences = MigrateLegacyPreferences();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("读取设置失败：" + ex);
+            preferences = new AppPreferences();
+        }
+        preferences.Shortcuts ??= new Dictionary<string, ShortcutDefinition>();
+        preferences.PinnedExtensions ??= new List<string>();
+        foreach (var action in ShortcutActions)
+            if (!preferences.Shortcuts.ContainsKey(action.Id)) preferences.Shortcuts[action.Id] = DefaultShortcut(action.Id);
+        if (!IsSafeWebUrl(preferences.Homepage)) preferences.Homepage = DefaultHomepage;
+        if (string.IsNullOrWhiteSpace(preferences.SearchUrl)) preferences.SearchUrl = DefaultSearchUrl;
+        if (preferences.Theme < 0 || preferences.Theme > 2) preferences.Theme = 0;
+        if (preferences.StartupMode != "restore") preferences.StartupMode = "homepage";
+        if (preferences.NewTabMode != "blank" && preferences.NewTabMode != "extension" && preferences.NewTabMode != "builtin") preferences.NewTabMode = "homepage";
+        preferences.SiteZoom ??= new Dictionary<string, double>();
+        if (preferences.ForceDarkMode != "schedule") preferences.ForceDarkMode = "always";
+        if (string.IsNullOrWhiteSpace(preferences.DnsTemplate)) preferences.DnsTemplate = "https://dns.alidns.com/dns-query";
+        preferences.ExtensionRecords ??= new List<ExtensionRecord>();
+        if (preferences.DownloadFolder == null) preferences.DownloadFolder = "";
+        if (preferences.FontSize < 0 || preferences.FontSize > 3) preferences.FontSize = 1;
+        if (preferences.CookiePolicy != "all" && preferences.CookiePolicy != "thirdparty") preferences.CookiePolicy = "none";
+        if (preferences.UpdateSource != "github" && preferences.UpdateSource != "gitee") preferences.UpdateSource = "github";
+        string[] frequencies = { "startup", "daily", "monthly", "quarterly", "never" };
+        if (Array.IndexOf(frequencies, preferences.UpdateFrequency) < 0) preferences.UpdateFrequency = "monthly";
+    }
+
+    private AppPreferences MigrateLegacyPreferences()
+    {
+        var result = new AppPreferences();
+        try
+        {
+            string settingsFile = Path.Combine(appDataPath, "settings.json");
+            if (File.Exists(settingsFile))
+            {
+                var saved = JsonSerializer.Deserialize<string[]>(File.ReadAllText(settingsFile));
+                if (saved?.Length > 0 && !string.IsNullOrWhiteSpace(saved[0])) result.SearchUrl = saved[0];
+            }
+            string themeFile = Path.Combine(appDataPath, "theme.json");
+            if (File.Exists(themeFile))
+            {
+                var savedTheme = JsonSerializer.Deserialize<int[]>(File.ReadAllText(themeFile));
+                if (savedTheme?.Length > 0) result.Theme = savedTheme[0];
+            }
+            string layoutFile = Path.Combine(appDataPath, "layout.json");
+            if (File.Exists(layoutFile))
+            {
+                var shown = JsonSerializer.Deserialize<bool[]>(File.ReadAllText(layoutFile));
+                if (shown?.Length >= 2) { result.ShowTabs = shown[0]; result.ShowStatus = shown[1]; }
+                if (shown?.Length >= 3) result.ShowBookmarks = shown[2];
+                result.WizardCompleted = true;
+            }
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("迁移旧设置失败：" + ex); }
+        return result;
+    }
+
+    private async Task SavePreferencesAsync()
+    {
+        try
+        {
+            Directory.CreateDirectory(appDataPath);
+            await dataWriteGate.WaitAsync();
+            try
+            {
+                string temporary = PreferencesPath + ".tmp";
+                await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(preferences, new JsonSerializerOptions { WriteIndented = true }));
+                if (File.Exists(PreferencesPath)) File.Replace(temporary, PreferencesPath, null); else File.Move(temporary, PreferencesPath);
+            }
+            finally { dataWriteGate.Release(); }
+        }
+        catch (Exception ex) { Status.Text = "保存设置失败：" + ex.Message; }
+    }
+
+    private void ApplyPreferences()
+    {
+        SetAppTheme(preferences.Theme);
+        Tabs.Visibility = preferences.ShowTabs ? Visibility.Visible : Visibility.Collapsed;
+        Status.Visibility = preferences.ShowStatus ? Visibility.Visible : Visibility.Collapsed;
+        UpdateBookmarkBarVisibility();
+        DownloadManager.AskEachTime = preferences.AskDownloadLocation;
+        DownloadManager.DefaultFolder = preferences.DownloadFolder;
+        AdBlocker.Enabled = preferences.AdBlockEnabled;
+        ErrorReporter.Enabled = preferences.ErrorReportUpload;
+        ErrorReporter.Source = preferences.UpdateSource;
+        ApplyFontSize();
+    }
+
+    private static readonly double[] FontScalePixels = { 14, 16, 18, 20 };
+    private void ApplyFontSize()
+    {
+        try
+        {
+            double px = FontScalePixels[Math.Clamp(preferences.FontSize, 0, FontScalePixels.Length - 1)];
+            string script = "(function(){var s=document.getElementById('cg-font');if(!s){s=document.createElement('style');s.id='cg-font';(document.head||document.documentElement).appendChild(s);}s.textContent='html,body{font-size:" + px.ToString(System.Globalization.CultureInfo.InvariantCulture) + "px !important;}';})();";
+            Browser?.CoreWebView2?.ExecuteScriptAsync(script);
+        }
+        catch { }
+    }
+
+    private void UpdateBookmarkBarVisibility()
+    {
+        BookmarkBarScroller.Visibility = preferences.ShowBookmarks && bookmarks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static ShortcutDefinition DefaultShortcut(string id) => id switch
+    {
+        "newTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.T, Ctrl = true },
+        "closeTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.W, Ctrl = true },
+        "reopenTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.T, Ctrl = true, Shift = true },
+        "focusAddress" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.L, Ctrl = true },
+        "bookmark" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.D, Ctrl = true },
+        "history" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.H, Ctrl = true },
+        "find" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.F, Ctrl = true },
+        "downloads" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.J, Ctrl = true },
+        "nextTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.Tab, Ctrl = true },
+        "prevTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.Tab, Ctrl = true, Shift = true },
+        _ => new ShortcutDefinition()
+    };
+
+    private ShortcutDefinition GetShortcut(string id) =>
+        preferences.Shortcuts != null && preferences.Shortcuts.TryGetValue(id, out var def) && def.Key != 0 ? def : DefaultShortcut(id);
+
+    private static string KeyName(int key)
+    {
+        var vk = (Windows.System.VirtualKey)key;
+        if (vk >= Windows.System.VirtualKey.Number0 && vk <= Windows.System.VirtualKey.Number9) return ((int)vk - (int)Windows.System.VirtualKey.Number0).ToString();
+        if (vk >= Windows.System.VirtualKey.A && vk <= Windows.System.VirtualKey.Z) return vk.ToString();
+        if (vk >= Windows.System.VirtualKey.F1 && vk <= Windows.System.VirtualKey.F12) return vk.ToString();
+        return vk switch
+        {
+            Windows.System.VirtualKey.Space => "Space",
+            Windows.System.VirtualKey.Enter => "Enter",
+            Windows.System.VirtualKey.Escape => "Esc",
+            Windows.System.VirtualKey.Back => "Backspace",
+            Windows.System.VirtualKey.Delete => "Delete",
+            Windows.System.VirtualKey.Insert => "Insert",
+            Windows.System.VirtualKey.Home => "Home",
+            Windows.System.VirtualKey.End => "End",
+            Windows.System.VirtualKey.PageUp => "PageUp",
+            Windows.System.VirtualKey.PageDown => "PageDown",
+            Windows.System.VirtualKey.Left => "Left",
+            Windows.System.VirtualKey.Right => "Right",
+            Windows.System.VirtualKey.Up => "Up",
+            Windows.System.VirtualKey.Down => "Down",
+            Windows.System.VirtualKey.Tab => "Tab",
+            _ => vk.ToString()
+        };
+    }
+
+    private static string FormatGesture(ShortcutDefinition def)
+    {
+        if (def == null || def.Key == 0) return "未设置";
+        return (def.Ctrl ? "Ctrl+" : "") + (def.Alt ? "Alt+" : "") + (def.Shift ? "Shift+" : "") + KeyName(def.Key);
+    }
+
+    private async Task SaveListAsync<T>(string name, IEnumerable<T> values)
+    {
+        Directory.CreateDirectory(appDataPath);
+        await dataWriteGate.WaitAsync();
+        try
+        {
+            string path = Path.Combine(appDataPath, name), temp = path + ".tmp";
+            await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(values));
+            if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+        }
+        finally { dataWriteGate.Release(); }
+    }
+
+    private async void AddHistory(string title, string url)
+    {
+        if (privateMode) return;
+        if (string.IsNullOrWhiteSpace(url) || url == "about:blank") return;
+        history.Insert(0, new HistoryItem { Title = string.IsNullOrWhiteSpace(title) ? url : title, Url = url, Visited = DateTime.Now });
+        if (history.Count > 800) history.RemoveRange(800, history.Count - 800);
+        await SaveListAsync("history.json", history);
+    }
+
+    private static readonly bool tracing = Environment.GetEnvironmentVariable("CHAOGUANG_TRACE") == "1";
+    private static void Trace(string message)
+    {
+        if (!tracing) return;
+        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "chaoguang-trace.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + "\n"); } catch { }
+    }
+
+    private void MainWindow_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key is Windows.System.VirtualKey.Control or Windows.System.VirtualKey.Shift or Windows.System.VirtualKey.Menu) return;
+        bool control = IsKeyDown(Windows.System.VirtualKey.Control);
+        bool shift = IsKeyDown(Windows.System.VirtualKey.Shift);
+        bool alt = IsKeyDown(Windows.System.VirtualKey.Menu);
+        Trace("keydown " + e.Key + " ctrl=" + control + " shift=" + shift + " alt=" + alt);
+        foreach (var action in ShortcutActions)
+        {
+            var def = GetShortcut(action.Id);
+            if (def.Key != 0 && def.Key == (int)e.Key && def.Ctrl == control && def.Shift == shift && def.Alt == alt)
+            {
+                e.Handled = true;
+                InvokeShortcut(action.Id);
+                return;
+            }
+        }
+    }
+
+    private static bool IsKeyDown(Windows.System.VirtualKey key) =>
+        Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+    private void InvokeShortcut(string id)
+    {
+        switch (id)
+        {
+            case "newTab": CreateTab(NewTabUrl); break;
+            case "closeTab":
+                if (Tabs.SelectedItem is Microsoft.UI.Xaml.Controls.TabViewItem selected)
+                {
+                    var tab = browserTabs.FirstOrDefault(item => item.Item == selected);
+                    if (tab != null) RequestCloseTab(tab);
+                }
+                break;
+            case "reopenTab": ReopenLastClosedTab(); break;
+            case "focusAddress": Address.Focus(FocusState.Programmatic); Address.SelectAll(); break;
+            case "bookmark": Bookmark_Click(null, null); break;
+            case "history": History_Click(null, null); break;
+            case "find": OpenFindDialog(); break;
+            case "downloads": Downloads_Click(null, null); break;
+            case "nextTab":
+            case "prevTab":
+                if (Tabs.TabItems.Count > 0)
+                {
+                    int step = id == "prevTab" ? -1 : 1;
+                    Tabs.SelectedIndex = (Tabs.SelectedIndex + step + Tabs.TabItems.Count) % Tabs.TabItems.Count;
+                }
+                break;
+        }
+    }
+
+    private async void Bookmark_Click(object sender, RoutedEventArgs e)
+    {
+        string url = Browser?.CoreWebView2?.Source;
+        if (string.IsNullOrWhiteSpace(url) || url == "about:blank") { Status.Text = "当前没有可收藏的网页。"; return; }
+        string title = Browser.CoreWebView2.DocumentTitle;
+        var existing = bookmarks.FirstOrDefault(item => item.Url == url);
+        if (existing != null)
+        {
+            var result = await new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "收藏已存在", Content = existing.Title, PrimaryButtonText = "移除收藏", CloseButtonText = "保留" }.ShowAsync();
+            if (result == ContentDialogResult.Primary) { bookmarks.Remove(existing); await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); Status.Text = "已从收藏夹移除。"; }
+            return;
+        }
+        var panel = new StackPanel { Spacing = 8 };
+        var titleBox = new TextBox { Header = "名称", Text = string.IsNullOrWhiteSpace(title) ? url : title };
+        var urlBox = new TextBox { Header = "网址", Text = url, IsReadOnly = true };
+        panel.Children.Add(titleBox); panel.Children.Add(urlBox);
+        var dialog = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "添加到收藏夹", Content = panel, PrimaryButtonText = "保存", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (string.IsNullOrWhiteSpace(titleBox.Text)) { Status.Text = "收藏名称不能为空。"; return; }
+        bookmarks.Insert(0, new BookmarkItem { Title = titleBox.Text.Trim(), Url = url });
+        await SaveListAsync("bookmarks.json", bookmarks);
+        RefreshBookmarkBar();
+        Status.Text = "已添加到收藏夹。";
+    }
+
+    private void ShowBookmarks()
+    {
+        var panel = new StackPanel { Spacing = 6, Padding = new Thickness(8) };
+        var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var add = new Button { Content = "添加当前页" }; add.Click += Bookmark_Click;
+        var import = new Button { Content = "导入旧收藏" }; import.Click += ImportBookmarks_Click;
+        var export = new Button { Content = "导出收藏" }; export.Click += ExportBookmarks_Click;
+        toolbar.Children.Add(add); toolbar.Children.Add(import); toolbar.Children.Add(export); panel.Children.Add(toolbar);
+        var list = new ListView { ItemsSource = bookmarks, SelectionMode = ListViewSelectionMode.None, MaxHeight = 480 };
+        list.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Orientation='Horizontal' Spacing='8'><TextBlock Text='{Binding Title}' Width='250' TextTrimming='CharacterEllipsis'/><Button Content='打开' Tag='{Binding Url}'/><Button Content='删除' Tag='{Binding Url}'/></StackPanel></DataTemplate>");
+        list.ContainerContentChanging += (_, args) =>
+        {
+            if (args.InRecycleQueue || args.ItemContainer is not ListViewItem container || container.ContentTemplateRoot is not StackPanel row) return;
+            if (row.Children.Count < 3) return;
+            var open = row.Children[1] as Button; var delete = row.Children[2] as Button;
+            open.Click += (_, _) => CreateTab(open.Tag as string);
+            delete.Click += async (_, _) => { bookmarks.RemoveAll(item => item.Url == (delete.Tag as string)); await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); list.ItemsSource = null; list.ItemsSource = bookmarks; };
+        };
+        panel.Children.Add(list);
+        var dialog = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "收藏夹", Content = panel, CloseButtonText = "关闭" };
+        _ = dialog.ShowAsync();
+    }
+
+    private async void ImportBookmarks_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
+            picker.FileTypeFilter.Add(".txt"); picker.FileTypeFilter.Add(".json"); InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSingleFileAsync(); if (file == null) return;
+            string content = await File.ReadAllTextAsync(file.Path);
+            var imported = Path.GetExtension(file.Path).Equals(".json", StringComparison.OrdinalIgnoreCase)
+                ? JsonSerializer.Deserialize<List<BookmarkItem>>(content) ?? new()
+                : ParseLegacyBookmarks(content);
+            foreach (var item in imported.Where(IsValidBookmark)) if (!bookmarks.Any(old => old.Url == item.Url)) bookmarks.Add(item);
+            await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); Status.Text = "收藏导入完成。";
+        }
+        catch (Exception ex) { await ShowMessageAsync("导入收藏失败", ex.Message); }
+    }
+
+    private static bool IsValidBookmark(BookmarkItem item) => item != null && !string.IsNullOrWhiteSpace(item.Title) && Uri.TryCreate(item.Url, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https");
+    private static List<BookmarkItem> ParseLegacyBookmarks(string text)
+    {
+        var lines = text.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0 || !int.TryParse(lines[0], out int count) || count < 0 || count > 10000 || lines.Length != 1 + count * 2) throw new InvalidDataException("收藏文件格式无效。");
+        var result = new List<BookmarkItem>();
+        for (int i = 0; i < count; i++) result.Add(new BookmarkItem { Title = lines[1 + i * 2], Url = lines[2 + i * 2] });
+        if (result.Any(item => !IsValidBookmark(item))) throw new InvalidDataException("收藏文件包含无效网址或标题。");
+        return result;
+    }
+    private async void ExportBookmarks_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FileSavePicker { SuggestedStartLocation = PickerLocationId.DocumentsLibrary, SuggestedFileName = "ChaoguangBookmarks" };
+            picker.FileTypeChoices.Add("JSON", new List<string> { ".json" }); picker.FileTypeChoices.Add("旧版 TXT", new List<string> { ".txt" });
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this)); var file = await picker.PickSaveFileAsync(); if (file == null) return;
+            string output = Path.GetExtension(file.Path).Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                ? bookmarks.Count + Environment.NewLine + string.Join(Environment.NewLine, bookmarks.SelectMany(item => new[] { item.Title, item.Url }))
+                : JsonSerializer.Serialize(bookmarks, new JsonSerializerOptions { WriteIndented = true });
+            await File.WriteAllTextAsync(file.Path, output); Status.Text = "收藏已导出。";
+        }
+        catch (Exception ex) { await ShowMessageAsync("导出收藏失败", ex.Message); }
+    }
+
+    private void History_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new MenuFlyout();
+        foreach (var item in history.Take(30)) { var entry = new MenuFlyoutItem { Text = item.Title + " · " + item.Visited.ToString("g") }; entry.Click += (_, _) => CreateTab(item.Url); menu.Items.Add(entry); }
+        if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "暂无历史记录", IsEnabled = false });
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var clear = new MenuFlyoutItem { Text = "清除历史记录" };
+        clear.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Status.Text = "历史记录已清除。"; };
+        menu.Items.Add(clear);
+        menu.ShowAt((FrameworkElement)(sender ?? Tabs));
+    }
+
+    private async void OpenFindDialog()
+    {
+        if (preferences.FindBarEnabled) { ShowFindBar(); return; }
+        var box = new TextBox { PlaceholderText = "输入页面内查找文本" };
+        var info = new TextBlock { Opacity = 0.75, FontSize = 12 };
+        var panel = new StackPanel { Spacing = 8, MinWidth = 360 };
+        panel.Children.Add(box); panel.Children.Add(info);
+        var dialog = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "在页面中查找", Content = panel, PrimaryButtonText = "下一个", SecondaryButtonText = "上一个", CloseButtonText = "关闭" };
+        box.Loaded += (_, _) => { box.Focus(FocusState.Programmatic); box.SelectAll(); };
+        box.TextChanged += async (_, _) => { info.Text = await CountMatchesAsync(box.Text); };
+        dialog.PrimaryButtonClick += async (_, args) => { args.Cancel = true; await RunFindAsync(box.Text, false); info.Text = await CountMatchesAsync(box.Text); };
+        dialog.SecondaryButtonClick += async (_, args) => { args.Cancel = true; await RunFindAsync(box.Text, true); info.Text = await CountMatchesAsync(box.Text); };
+        _ = await dialog.ShowAsync();
+    }
+
+    private async Task<string> CountMatchesAsync(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || Browser?.CoreWebView2 == null) return string.Empty;
+        try
+        {
+            string value = JsonSerializer.Serialize(text);
+            string script = "(function(){try{var t=" + value + ";if(!t)return 0;var s=(document.body?document.body.innerText:'');var n=0,i=0;while((i=s.indexOf(t,i))>=0){n++;i+=t.length;}return n;}catch(e){return -1;}})()";
+            string result = await Browser.CoreWebView2.ExecuteScriptAsync(script);
+            if (int.TryParse(result, out int count) && count >= 0) return "共 " + count + " 处匹配（跨域框架/PDF 内不计）";
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private async Task RunFindAsync(string text, bool backwards)
+    {
+        if (string.IsNullOrWhiteSpace(text)) { Status.Text = "请输入查找内容。"; return; }
+        try
+        {
+            string value = JsonSerializer.Serialize(text);
+            string script = "window.find(" + value + ",false," + (backwards ? "true" : "false") + ",true,false,false,false)";
+            string result = await Browser?.CoreWebView2?.ExecuteScriptAsync(script);
+            Status.Text = result == "true" ? "已选中匹配文本。" : "未找到匹配内容。部分跨域框架和 PDF 无法查找。";
+        }
+        catch (Exception ex) { Status.Text = "页面内查找失败：" + ex.Message; }
+    }
+
+    private void Downloads_Click(object sender, RoutedEventArgs e)
+    {
+        ShowDownloadBubble(sender as FrameworkElement ?? DownloadButton);
+    }
+
+    private static FontIcon MenuIcon(string glyph) => new FontIcon { Glyph = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 14 };
+
+    private void More_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new MenuFlyout();
+        void Add(string text, string glyph, RoutedEventHandler action)
+        {
+            var item = new MenuFlyoutItem { Text = text, Icon = MenuIcon(glyph) };
+            item.Click += action;
+            menu.Items.Add(item);
+        }
+        Add("新建标签页", "\uE710", (_, _) => CreateTab(NewTabUrl));
+        Add("复制当前链接", "\uE8C8", (_, _) => { if (!string.IsNullOrWhiteSpace(Browser?.CoreWebView2?.Source)) { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(Browser.CoreWebView2.Source); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); Status.Text = "已复制当前链接。"; } });
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("下载", "\uE896", Downloads_Click);
+        Add("历史记录", "\uE81C", History_Click);
+        Add("完整历史记录页", "\uE81C", (_, _) => ShowHistoryPage());
+        Add("收藏夹", "\uE8A4", (_, _) => ShowBookmarks());
+        Add("网页查找", "\uE721", (_, _) => OpenFindDialog());
+        Add("标签页搜索", "\uE71E", (_, _) => ShowTabSearch());
+        Add("静音 / 取消静音当前标签", "\uE74F", (_, _) => ToggleMuteCurrentTab());
+        Add("画中画", "\uE714", PictureInPicture_Click);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("阅读模式", "\uE736", ReadingMode_Click);
+        Add("网页截图", "\uE871", Screenshot_Click);
+        Add("打印预览", "\uE8A5", PrintPreview_Click);
+        Add("系统打印", "\uE749", SystemPrint_Click);
+        Add("保存 PDF", "\uE74E", SavePdf_Click);
+        Add("二维码", "\uE8FE", QrCode_Click);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("放大", "\uE8A3", (_, _) => SetZoom(zoomPercent + 10));
+        Add("缩小", "\uE71F", (_, _) => SetZoom(zoomPercent - 10));
+        Add("重置缩放", "\uE71E", (_, _) => SetZoom(100));
+        Add("全屏", "\uE740", (_, _) => AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("导入 CRX 扩展…", "\uE8B5", (_, _) => _ = ImportCrxAsync());
+        Add("管理已安装扩展…", "\uE7B8", (_, _) => _ = ShowExtensionsAsync());
+        Add("打开隐私窗口", "\uE727", (_, _) => CreatePrivateWindow());
+        Add("AI 侧边助手", "\uE99A", (_, _) => ShowAiSidebar());
+        Add("多线程下载（新建任务）", "\uE896", ParallelDownload_Click);
+        Add("稍后读 / 本地知识库", "\uE8F1", (_, _) => _ = ShowReadLaterAsync());
+        Add("整页截图", "\uE871", (_, _) => _ = FullPageScreenshotAsync());
+        Add("截图标注 / OCR", "\uE70F", (_, _) => _ = AnnotateScreenshotAsync());
+        menu.Items.Add(BuildSyncMenu());
+        menu.Items.Add(BuildContainerMenu());
+        Add("鼠标手势与超级拖拽", "\uE99A", (_, _) => _ = ShowGesturesHelpAsync());
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("关于我们", "\uE946", (_, _) => _ = ShowAboutAsync());
+        if (browserTabs.Count > 1)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            foreach (var tab in browserTabs.Take(15))
+            {
+                var entry = new MenuFlyoutItem { Text = (tab.Hibernated ? "[已休眠] " : "") + tab.Title };
+                entry.Click += (_, _) => { Tabs.SelectedItem = tab.Item; };
+                menu.Items.Add(entry);
+            }
+        }
+        menu.ShowAt((FrameworkElement)sender);
+    }
+
+    private async void SetZoom(int percent)
+    {
+        zoomPercent = Math.Clamp(percent, 50, 200);
+        if (Browser?.CoreWebView2 != null)
+        {
+            try
+            {
+                await Browser.CoreWebView2.ExecuteScriptAsync("document.body.style.zoom='" + (zoomPercent / 100.0).ToString(System.Globalization.CultureInfo.InvariantCulture) + "'");
+                if (preferences.PerSiteZoom)
+                {
+                    string host = "";
+                    try { host = new Uri(Browser.CoreWebView2.Source).Host; } catch { }
+                    if (!string.IsNullOrEmpty(host))
+                    {
+                        if (zoomPercent == 100) preferences.SiteZoom.Remove(host);
+                        else preferences.SiteZoom[host] = zoomPercent / 100.0;
+                        await SavePreferencesAsync();
+                    }
+                }
+            }
+            catch (Exception ex) { Status.Text = "缩放失败：" + ex.Message; return; }
+        }
+        Status.Text = "网页缩放：" + zoomPercent + "%";
+    }
+
+    private async void SaveSession()
+    {
+        try
+        {
+            if (privateMode) return;
+            await dataWriteGate.WaitAsync();
+            try
+            {
+                var tabs = browserTabs.Select((tab, order) => new { url = tab.View?.CoreWebView2?.Source ?? tab.Url, title = tab.View?.CoreWebView2?.DocumentTitle ?? tab.Title, pinned = tab.Pinned, order }).ToArray();
+                var payload = JsonSerializer.Serialize(new { tabs, selectedIndex = Tabs?.SelectedIndex ?? 0 });
+                string path = Path.Combine(appDataPath, "tab-session.json");
+                string temporary = path + ".tmp";
+                await File.WriteAllTextAsync(temporary, payload);
+                if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);
+            }
+            finally { dataWriteGate.Release(); }
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("保存会话失败：" + ex); }
+    }
+
+    private void AddTab_Click(Microsoft.UI.Xaml.Controls.TabView sender, object args) => CreateTab(NewTabUrl);
+    private async void CloseTab_Click(Microsoft.UI.Xaml.Controls.TabView sender, Microsoft.UI.Xaml.Controls.TabViewTabCloseRequestedEventArgs args)
+    {
+        var tab = browserTabs.FirstOrDefault(item => item.Item == args.Tab);
+        if (tab != null) await CloseTabAsync(tab);
+    }
+    private async Task CloseTabAsync(BrowserTab tab)
+    {
+        Trace("CloseTabAsync enter tab=" + tab.Id.Substring(0, 6) + " pinned=" + tab.Pinned);
+        if (tab.Pinned) return;
+        if (tab.View?.CoreWebView2 != null)
+        {
+            try
+            {
+                bool hasBeforeUnload = await tab.View.CoreWebView2.ExecuteScriptAsync("Boolean(window.onbeforeunload || document.querySelector('[onbeforeunload]'))") == "true";
+                if (hasBeforeUnload)
+                {
+                    var result = await new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "关闭此标签？", Content = "此网页可能有尚未保存的更改。", PrimaryButtonText = "关闭标签", CloseButtonText = "继续浏览" }.ShowAsync();
+                    if (result != ContentDialogResult.Primary) return;
+                }
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine("检查页面关闭提示失败：" + ex); }
+        }
+        RemoveTab(tab);
+    }
+
+    private BrowserTab CreateTab(string url, bool select = true, string containerId = null, CoreWebView2Environment envOverride = null)
+    {
+        var tab = new BrowserTab { Url = url, ContainerId = containerId, Env = envOverride };
+        var view = new Microsoft.UI.Xaml.Controls.WebView2();
+        tab.View = view;
+        tab.Item = new Microsoft.UI.Xaml.Controls.TabViewItem { Header = tab.Title, Tag = view, IsClosable = true };
+        tab.Item.ContextFlyout = BuildTabMenu(tab);
+        browserTabs.Add(tab);
+        Tabs.TabItems.Add(tab.Item);
+        if (select) Tabs.SelectedItem = tab.Item;
+        if (environment != null) _ = InitializeTabAsync(tab);
+        SaveSession();
+        return tab;
+    }
+
+    private async Task InitializeTabAsync(BrowserTab tab)
+    {
+        try
+        {
+            await tab.View.EnsureCoreWebView2Async(tab.Env ?? environment);
+            tab.Hibernated = false;
+            tab.LastActiveUtc = DateTime.UtcNow;
+            var core = tab.View.CoreWebView2;
+            if (!privateMode && !extensionBarSeeded) { extensionBarSeeded = true; await RefreshExtensionUiAsync(core); }
+            core.SourceChanged += (_, _) => { tab.Url = core.Source; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item && !addressEditing) Address.Text = tab.Url; SaveSession(); };
+            core.DocumentTitleChanged += (_, _) => { Trace("title event tab=" + tab.Id.Substring(0, 6) + " title=" + core.DocumentTitle); tab.Title = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "加载中" : core.DocumentTitle; tab.Item.Header = tab.Title; SaveSession(); };
+            core.NavigationCompleted += (_, args) => { tab.LastActiveUtc = DateTime.UtcNow; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) { Address.Text = core.Source; Status.Text = args.IsSuccess ? string.Empty : "页面加载失败。"; } if (args.IsSuccess) AddHistory(core.DocumentTitle, core.Source); SaveSession(); };
+            core.NavigationStarting += (_, _) => { if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) Status.Text = "正在加载…"; };
+            core.NewWindowRequested += (_, args) => { args.Handled = true; if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var newUri) && (newUri.Scheme == "http" || newUri.Scheme == "https")) CreateTab(args.Uri); };
+            core.NavigationStarting += (navigationSender, navigationArgs) =>
+            {
+                if (!IsSafeWebUrl(navigationArgs.Uri) && !IsExtensionUrl(navigationArgs.Uri) && navigationArgs.Uri != "about:blank")
+                {
+                    navigationArgs.Cancel = true;
+                    ProtectionStats.Increment(ProtectionStats.Kind.Warning);
+                    if (navigationArgs.IsUserInitiated) _ = ConfirmExternalNavigationAsync(navigationArgs.Uri);
+                    else Status.Text = "已拦截非 HTTP/HTTPS 导航。";
+                }
+            };
+            core.PermissionRequested += Core_PermissionRequested;
+            var savedRules = LoadPermissionRules();
+            core.PermissionRequested += (_, args) =>
+            {
+                if (!IsSafeWebUrl(args.Uri)) return;
+                string key = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + "|" + args.PermissionKind;
+                if (savedRules.TryGetValue(key, out bool allowed)) args.State = allowed ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
+            };
+            WirePageFeatures(tab, core);
+            core.ServerCertificateErrorDetected += (_, args) => { args.Action = CoreWebView2ServerCertificateErrorAction.Cancel; ProtectionStats.Increment(ProtectionStats.Kind.Warning); Status.Text = "证书验证失败，已阻止连接。"; };
+            core.DownloadStarting += DownloadManager.Starting;
+            if (tab.Url != "about:blank") core.Navigate(Uri.TryCreate(tab.Url, UriKind.Absolute, out var tabUri) && (tabUri.Scheme == "http" || tabUri.Scheme == "https" || tabUri.Scheme == "chrome-extension") ? tab.Url : Resolve(tab.Url));
+        }
+        catch (Exception ex) { await ShowMessageAsync("标签初始化失败", ex.Message); }
+    }
+
+    private MenuFlyout BuildTabMenu(BrowserTab tab)
+    {
+        var menu = new MenuFlyout();
+        var pin = new MenuFlyoutItem { Text = "固定标签" };
+        pin.Click += (_, _) => { tab.Pinned = !tab.Pinned; tab.Item.IsClosable = !tab.Pinned; pin.Text = tab.Pinned ? "取消固定" : "固定标签"; SaveSession(); };
+        var duplicate = new MenuFlyoutItem { Text = "复制标签" };
+        duplicate.Click += (_, _) => CreateTab(tab.View?.CoreWebView2?.Source ?? tab.Url);
+        var closeRight = new MenuFlyoutItem { Text = "关闭右侧标签" };
+        closeRight.Click += (_, _) => CloseRightTabs(tab);
+        var reopen = new MenuFlyoutItem { Text = "重新打开已关闭标签" };
+        reopen.Click += (_, _) => ReopenLastClosedTab();
+        menu.Items.Add(pin); menu.Items.Add(duplicate); menu.Items.Add(closeRight); menu.Items.Add(reopen);
+        menu.Opening += (_, _) => { pin.Text = tab.Pinned ? "取消固定" : "固定标签"; reopen.IsEnabled = closedTabs.Count > 0 || closedTabUrls.Count > 0; };
+        return menu;
+    }
+
+    private readonly Stack<string> closedTabUrls = new();
+    private void RequestCloseTab(BrowserTab tab) => _ = CloseTabAsync(tab);
+    private void RemoveTab(BrowserTab tab)
+    {
+        Trace("RemoveTab enter url=" + (tab.View?.CoreWebView2?.Source ?? tab.Url) + " viewNull=" + (tab.View == null));
+        closedTabs.Push(new ClosedTabItem { Url = tab.View?.CoreWebView2?.Source ?? tab.Url, Title = tab.Title, Pinned = tab.Pinned });
+        while (closedTabs.Count > 20)
+        {
+            var kept = closedTabs.Take(20).ToArray();
+            closedTabs.Clear();
+            foreach (var value in kept.Reverse()) closedTabs.Push(value);
+        }
+        _ = SaveClosedTabsAsync();
+        if (tab.View?.CoreWebView2 != null) tab.View.CoreWebView2.DownloadStarting -= DownloadManager.Starting;
+        void CloseTabView() { tab.View?.Close(); Tabs.TabItems.Remove(tab.Item); browserTabs.Remove(tab); SaveSession(); if (Tabs.TabItems.Count == 0) CreateTab(NewTabUrl); }
+        if (tab.View?.CoreWebView2 != null && DownloadManager.DeferClose(tab.View.CoreWebView2, CloseTabView)) return;
+        CloseTabView();
+    }
+
+    private void CloseTab(Microsoft.UI.Xaml.Controls.TabViewItem item)
+    {
+        var tab = browserTabs.FirstOrDefault(x => x.Item == item);
+        if (tab != null) RequestCloseTab(tab);
+    }
+    private void CloseRightTabs(BrowserTab tab)
+    {
+        int position = Tabs.TabItems.IndexOf(tab.Item);
+        if (position < 0) return;
+        foreach (var other in browserTabs.Where(x => Tabs.TabItems.IndexOf(x.Item) > position && !x.Pinned).ToList()) RemoveTab(other);
+        SaveSession();
+    }
+    private async void ReopenLastClosedTab()
+    {
+        Trace("Reopen enter closedTabs=" + closedTabs.Count + " closedUrls=" + closedTabUrls.Count);
+        string url = null;
+        string title = "新标签页";
+        bool pinned = false;
+        if (closedTabs.Count > 0) { var item = closedTabs.Pop(); url = item.Url; title = item.Title; pinned = item.Pinned; }
+        else if (closedTabUrls.Count > 0) url = closedTabUrls.Pop();
+        Trace("Reopen picked url=" + url);
+        if (url == null) return;
+        var tab = CreateTab(url);
+        tab.Title = title; tab.Item.Header = title; tab.Pinned = pinned; tab.Item.IsClosable = !pinned;
+        await SaveClosedTabsAsync();
+    }
+    private async Task SaveClosedTabsAsync()
+    {
+        if (!privateMode) await SaveListAsync("closed-tabs.json", closedTabs);
+    }
+    private void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        Trace("selection changed index=" + Tabs.SelectedIndex);
+        if (Tabs.SelectedItem is Microsoft.UI.Xaml.Controls.TabViewItem selectedItem)
+        {
+            var selectedTab = browserTabs.FirstOrDefault(tab => tab.Item == selectedItem);
+            if (selectedTab != null)
+            {
+                if (selectedTab.Hibernated) ResumeTab(selectedTab);
+                selectedTab.LastActiveUtc = DateTime.UtcNow;
+            }
+        }
+        var active = Browser;
+        if (active != null) Address.Text = active.CoreWebView2?.Source ?? browserTabs.FirstOrDefault(t => t.View == active)?.Url ?? "";
+        UpdateSiteInfo(active?.CoreWebView2?.Source);
+        ShowActiveTab();
+        SaveSession();
+    }
+
+    private void ShowActiveTab()
+    {
+        PageArea.Children.Clear();
+        if (Browser is { } view) PageArea.Children.Add(view);
+    }
+
+    private static readonly TimeSpan HibernationIdle = ResolveHibernationIdle();
+
+    private static TimeSpan ResolveHibernationIdle()
+    {
+        string raw = Environment.GetEnvironmentVariable("CHAOGUANG_TAB_IDLE_SECONDS");
+        if (int.TryParse(raw, out int seconds) && seconds > 0) return TimeSpan.FromSeconds(seconds);
+        return TimeSpan.FromMinutes(15);
+    }
+
+    private void HibernateIdleTabs()
+    {
+        if (privateMode) return;
+        foreach (var tab in browserTabs.ToList())
+        {
+            if (tab.Hibernated || tab.Pinned) continue;
+            if (Tabs.SelectedItem is Microsoft.UI.Xaml.Controls.TabViewItem selected && selected == tab.Item) continue;
+            if (DateTime.UtcNow - tab.LastActiveUtc < HibernationIdle) continue;
+            HibernateTab(tab);
+        }
+    }
+
+    private void HibernateTab(BrowserTab tab)
+    {
+        if (tab.View?.CoreWebView2 == null) return;
+        if (DownloadManager.HasActive(tab.View.CoreWebView2)) { tab.LastActiveUtc = DateTime.UtcNow; return; }
+        try
+        {
+            tab.Url = tab.View.CoreWebView2.Source ?? tab.Url;
+            if (!string.IsNullOrWhiteSpace(tab.View.CoreWebView2.DocumentTitle)) tab.Title = tab.View.CoreWebView2.DocumentTitle;
+            tab.View.CoreWebView2.DownloadStarting -= DownloadManager.Starting;
+            tab.View.Close();
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("休眠标签失败：" + ex); }
+        tab.View = null;
+        tab.Hibernated = true;
+        tab.Item.Tag = null;
+        tab.Item.Header = tab.Title + " · 已休眠";
+        SaveSession();
+    }
+
+    private void ResumeTab(BrowserTab tab)
+    {
+        if (!tab.Hibernated) return;
+        try
+        {
+            var view = new Microsoft.UI.Xaml.Controls.WebView2();
+            tab.View = view;
+            tab.Hibernated = false;
+            tab.Item.Tag = view;
+            tab.Item.Header = tab.Title;
+            tab.LastActiveUtc = DateTime.UtcNow;
+            if (environment != null) _ = InitializeTabAsync(tab);
+            SaveSession();
+        }
+        catch (Exception ex) { Status.Text = "恢复标签失败：" + ex.Message; }
+    }
+
+    private void RefreshBookmarkBar()
+    {
+        BookmarkBar.Children.Clear();
+        if (bookmarks.Count > 0)
+        {
+            var manage = new Button { Content = "管理收藏", Padding = new Thickness(8, 2, 8, 2), FontSize = 11, CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
+            manage.Click += (_, _) => ShowBookmarks();
+            BookmarkBar.Children.Add(manage);
+        }
+        foreach (var item in bookmarks.Take(40))
+        {
+            var button = new Button { Content = item.Title, Tag = item.Url, Padding = new Thickness(10, 4, 10, 4), FontSize = 12, CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
+            ToolTipService.SetToolTip(button, item.Url);
+            button.Click += (_, _) => CreateTab(item.Url);
+            var flyout = new MenuFlyout();
+            var remove = new MenuFlyoutItem { Text = "从书签栏移除" };
+            remove.Click += async (_, _) => { bookmarks.RemoveAll(b => b.Url == item.Url); await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); };
+            flyout.Items.Add(remove);
+            button.ContextFlyout = flyout;
+            BookmarkBar.Children.Add(button);
+        }
+        // 没有收藏时整条收藏栏收回，不占用界面空间。
+        BookmarkBarScroller.Visibility = preferences.ShowBookmarks && bookmarks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+    private static bool IsSafeWebUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https") && !string.IsNullOrWhiteSpace(uri.Host);
+
+    private static bool IsExtensionUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == "chrome-extension";
+
+    private static string NormalizeHomepage(string value)
+    {
+        value = (value ?? "").Trim();
+        if (value.Length == 0) return null;
+        if (!value.Contains("://") && value.Contains('.') && !value.Any(char.IsWhiteSpace)) value = "https://" + value;
+        return IsSafeWebUrl(value) ? value : null;
+    }
+
+    // ---------- 站点信息 / 字体 / Cookie / 广告拦截 / 密码自动填充 ----------
+    private bool IsActiveTab(BrowserTab tab) => (Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item;
+
+    private void ApplyFontSizeToCore(CoreWebView2 core)
+    {
+        if (core == null) return;
+        try
+        {
+            double px = FontScalePixels[Math.Clamp(preferences.FontSize, 0, FontScalePixels.Length - 1)];
+            string script = "(function(){var s=document.getElementById('cg-font');if(!s){s=document.createElement('style');s.id='cg-font';(document.head||document.documentElement).appendChild(s);}s.textContent='html,body{font-size:" + px.ToString(System.Globalization.CultureInfo.InvariantCulture) + "px !important;}';})();";
+            _ = core.ExecuteScriptAsync(script);
+        }
+        catch { }
+    }
+
+    private void UpdateSiteInfo(string url)
+    {
+        try
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == "https")
+            {
+                SiteInfoIcon.Glyph = "\uE72E"; // 锁
+                SiteInfoIcon.Foreground = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0x2E, 0x7D, 0x32)); // 绿色
+                ToolTipService.SetToolTip(SiteInfoIcon, "安全连接（HTTPS）");
+            }
+            else if (Uri.TryCreate(url, UriKind.Absolute, out var httpUri) && httpUri.Scheme == "http")
+            {
+                SiteInfoIcon.Glyph = "\uE7BA"; // 警告
+                SiteInfoIcon.Foreground = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0xC6, 0x28, 0x28)); // 红色
+                ToolTipService.SetToolTip(SiteInfoIcon, "不安全连接（HTTP，未加密）");
+            }
+            else
+            {
+                SiteInfoIcon.Glyph = "\uE721"; // 搜索
+                SiteInfoIcon.Foreground = new SolidColorBrush(Microsoft.UI.Colors.Gray);
+                ToolTipService.SetToolTip(SiteInfoIcon, "站点信息");
+            }
+        }
+        catch { }
+    }
+
+    private void SiteInfo_Click(object sender, RoutedEventArgs e)
+    {
+        string url = Browser?.CoreWebView2?.Source ?? "";
+        var panel = new StackPanel { Spacing = 6, MinWidth = 260 };
+        void Row(string k, string v) { panel.Children.Add(new TextBlock { Text = k + "：" + v, TextWrapping = TextWrapping.Wrap }); }
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https"))
+        {
+            Row("主机", uri.Host);
+            Row("协议", uri.Scheme.ToUpperInvariant());
+            Row("连接", uri.Scheme == "https" ? "已加密（安全）" : "未加密（不安全）");
+            Row("已阻止广告", ProtectionStats.Ads.ToString());
+            Row("已阻止跟踪器", ProtectionStats.Trackers.ToString());
+        }
+        else
+        {
+            panel.Children.Add(new TextBlock { Text = "当前标签页没有可显示的站点信息。", TextWrapping = TextWrapping.Wrap });
+        }
+        var flyout = new Flyout { Content = panel };
+        flyout.ShowAt(SiteInfoButton);
+    }
+
+    private void ClearAllCookies(CoreWebView2 core)
+    {
+        try { core?.CookieManager?.DeleteAllCookies(); } catch { }
+    }
+
+    private const string PasswordAutofillScript = @"(function(){
+  if(window.__cgPwdHooked) return; window.__cgPwdHooked=true;
+  function findPw(){ return Array.prototype.slice.call(document.querySelectorAll('input[type=password]')); }
+  function findUser(pw){ var form=pw.form||document; var inputs=Array.prototype.slice.call(form.querySelectorAll('input')); var idx=inputs.indexOf(pw); for(var i=idx-1;i>=0;i--){var el=inputs[i];var t=(el.type||'').toLowerCase();if(t==='text'||t==='email'||t==='tel') return el; if(el.name&&/user|email|login|account|phone|mobile/i.test(el.name)) return el;} return null; }
+  function snapshot(){ try{ var pw=findPw()[0]; if(!pw||!pw.value)return; var u=findUser(pw); window.chrome.webview.postMessage(JSON.stringify({type:'cg-password-save',host:location.host,origin:location.origin,username:u?u.value:'',password:pw.value})); }catch(e){} }
+  function hook(){ var pws=findPw(); pws.forEach(function(pw){ if(pw.__cgHooked)return; pw.__cgHooked=true; pw.addEventListener('change',snapshot); var f=pw.form; if(f&&!f.__cgHooked){ f.__cgHooked=true; f.addEventListener('submit',snapshot);} }); }
+  window.__cgFill=function(list){ try{ var es=typeof list==='string'?JSON.parse(list):list; if(!es||!es.length)return 0; var pw=findPw()[0]; if(!pw)return 0; var u=findUser(pw); var e=es[0]; var n=0; if(u&&!u.value&&e.username){u.value=e.username;u.dispatchEvent(new Event('input',{bubbles:true}));u.dispatchEvent(new Event('change',{bubbles:true}));n++;} if(!pw.value&&e.password){pw.value=e.password;pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));n++;} return n; }catch(err){return 0;} };
+  hook(); document.addEventListener('DOMContentLoaded',hook); try{ new MutationObserver(hook).observe(document.documentElement,{childList:true,subtree:true}); }catch(e){}
+})();";
+
+    private void WirePasswordAutofill(CoreWebView2 core)
+    {
+        try
+        {
+            _ = core.AddScriptToExecuteOnDocumentCreatedAsync(PasswordAutofillScript);
+            core.WebMessageReceived += (_, args) => HandlePasswordMessage(core, args);
+        }
+        catch (Exception ex) { AppLog.Write("VAULT", "注入密码脚本失败：" + ex.Message); }
+    }
+
+    private async void AutofillPasswordsAsync(CoreWebView2 core)
+    {
+        try
+        {
+            if (!PasswordVault.IsUnlocked) return;
+            var matches = PasswordVault.MatchForUrl(core.Source);
+            if (matches.Count == 0) return;
+            var payload = JsonSerializer.Serialize(matches.Select(m => new { username = m.Username, password = m.Password }));
+            await core.ExecuteScriptAsync("window.__cgFill && window.__cgFill(" + JsonSerializer.Serialize(payload) + ");");
+        }
+        catch { }
+    }
+
+    private async void HandlePasswordMessage(CoreWebView2 core, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        try
+        {
+            string json = args.TryGetWebMessageAsString();
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var type) || type.GetString() != "cg-password-save") return;
+            string host = root.TryGetProperty("host", out var h) ? h.GetString() : "";
+            string username = root.TryGetProperty("username", out var u) ? u.GetString() : "";
+            string password = root.TryGetProperty("password", out var p) ? p.GetString() : "";
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrEmpty(password)) return;
+            if (!PasswordVault.IsUnlocked) return; // 未解锁时不保存（无法加密）
+            var existing = PasswordVault.GetEntries().Any(en => string.Equals(en.Site, host, StringComparison.OrdinalIgnoreCase) && en.Username == username && en.Password == password);
+            if (existing) return;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = PageArea.XamlRoot,
+                Title = "保存密码？",
+                Content = new TextBlock { Text = "网站：" + host + "\n账号：" + (string.IsNullOrWhiteSpace(username) ? "（未填写）" : username) + "\n\n是否保存到密码管理器？", TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = "保存",
+                CloseButtonText = "不保存",
+                DefaultButton = ContentDialogButton.Primary
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            {
+                PasswordVault.AddOrUpdate(new VaultEntry { Site = host, Username = username, Password = password });
+                Status.Text = "密码已保存到密码管理器。";
+            }
+        }
+        catch (Exception ex) { AppLog.Write("VAULT", "处理密码消息失败：" + ex.Message); }
+    }
+
+    private void WirePageFeatures(BrowserTab tab, CoreWebView2 core)
+    {
+        try { PrepareVirtualHost(core); } catch { }
+        try
+        {
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (s, e) =>
+            {
+                try
+                {
+                    if (!Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var reqUri)) return;
+                    if (AdBlocker.ShouldBlock(reqUri, out bool tracker))
+                    {
+                        AdBlocker.Record(reqUri, tracker);
+                        e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "Content-Type: text/plain");
+                    }
+                }
+                catch { }
+            };
+        }
+        catch (Exception ex) { AppLog.Write("ADBLOCK", "注册拦截失败：" + ex.Message); }
+
+        core.NavigationStarting += (_, _) => { if (preferences.CookiePolicy == "all") ClearAllCookies(core); };
+        core.NavigationCompleted += (_, _) =>
+        {
+            ApplyFontSizeToCore(core);
+            ApplyPageEnhancements(core);
+            if (IsActiveTab(tab)) UpdateSiteInfo(core.Source);
+            if (preferences.CookiePolicy == "all") ClearAllCookies(core);
+            _ = Task.Run(async () => { try { await Task.Delay(200); DispatcherQueue.TryEnqueue(() => AutofillPasswordsAsync(core)); } catch { } });
+        };
+        core.SourceChanged += (_, _) => { if (IsActiveTab(tab)) UpdateSiteInfo(core.Source); };
+        WirePasswordAutofill(core);
+        try { Gestures_Attach(tab, core); } catch (Exception gex) { AppLog.Write("GESTURE", gex.Message); }
+        try { Containers_AttachTab(tab, core); } catch { }
+    }
+
+    private bool permissionDialogOpen;
+    private async void Core_PermissionRequested(CoreWebView2 sender, CoreWebView2PermissionRequestedEventArgs args)
+    {
+        args.State = CoreWebView2PermissionState.Deny;
+        if (privateMode || permissionDialogOpen || !IsSafeWebUrl(args.Uri)) return;
+        var deferral = args.GetDeferral();
+        permissionDialogOpen = true;
+        try
+        {
+            var remember = new CheckBox { Content = "记住此网站的选择" };
+            var panel = new StackPanel { Spacing = 8 };
+            panel.Children.Add(new TextBlock { Text = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + " 请求权限：" + args.PermissionKind, TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(remember);
+            var result = await new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "站点权限请求", Content = panel, PrimaryButtonText = "允许", SecondaryButtonText = "拒绝", CloseButtonText = "取消" }.ShowAsync();
+            bool allow = result == ContentDialogResult.Primary;
+            args.State = allow ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
+            if (remember.IsChecked == true)
+            {
+                var rules = LoadPermissionRules();
+                string key = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + "|" + args.PermissionKind;
+                rules[key] = allow;
+                await SaveListAsync("permissions.json", rules.Select(pair => new PermissionRule { Key = pair.Key, Allow = pair.Value }));
+            }
+        }
+        catch (Exception ex) { Status.Text = "站点权限默认拒绝：" + ex.Message; }
+        finally { permissionDialogOpen = false; deferral.Complete(); }
+    }
+
+    private sealed class PermissionRule { public string Key { get; set; } public bool Allow { get; set; } }
+    private Dictionary<string, bool> LoadPermissionRules()
+    {
+        try
+        {
+            string path = Path.Combine(appDataPath, "permissions.json");
+            var items = File.Exists(path) ? JsonSerializer.Deserialize<List<PermissionRule>>(File.ReadAllText(path)) : new();
+            return items?.Where(item => item != null && !string.IsNullOrWhiteSpace(item.Key)).ToDictionary(item => item.Key, item => item.Allow) ?? new();
+        }
+        catch { return new(); }
+    }
+    private async Task ConfirmExternalNavigationAsync(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || (uri.Scheme != "mailto" && uri.Scheme != "tel")) { Status.Text = "为安全起见，已阻止该外部协议。"; return; }
+        var result = await new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "打开外部应用？", Content = uri.AbsoluteUri, PrimaryButtonText = "打开", CloseButtonText = "取消" }.ShowAsync();
+        if (result == ContentDialogResult.Primary) await Windows.System.Launcher.LaunchUriAsync(uri);
+    }
+
+    private void Home_Click(object sender, RoutedEventArgs e) { if (Browser?.CoreWebView2 == null) return; Browser.CoreWebView2.Navigate(preferences.Homepage); }
+    private void Back_Click(object sender, RoutedEventArgs e) { if (Browser?.CoreWebView2?.CanGoBack == true) Browser.CoreWebView2.GoBack(); }
+    private void Forward_Click(object sender, RoutedEventArgs e) { if (Browser?.CoreWebView2?.CanGoForward == true) Browser.CoreWebView2.GoForward(); }
+    private void Refresh_Click(object sender, RoutedEventArgs e) => Browser?.CoreWebView2?.Reload();
+
+
+    private string Resolve(string input)
+    {
+        input = (input ?? "").Trim();
+        if (input.Length == 0 || input == "about:blank") return "about:blank";
+        if (IsExtensionUrl(input)) return input;
+        if (Uri.TryCreate(input, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https")) return uri.AbsoluteUri;
+        if (!input.Any(char.IsWhiteSpace) && !input.Contains("://") && (input.Contains('.') || input.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)) && Uri.TryCreate("https://" + input, UriKind.Absolute, out uri)) return uri.AbsoluteUri;
+        return SearchUrl + Uri.EscapeDataString(input);
+    }
+
+    private void Go_Click(object sender, RoutedEventArgs e) => NavigateAddress();
+    private void Settings_Click(object sender, RoutedEventArgs e) => ShowSettings();
+
+    private void SetAppTheme(int theme)
+    {
+        var requested = theme == 1 ? Microsoft.UI.Xaml.ElementTheme.Light : theme == 2 ? Microsoft.UI.Xaml.ElementTheme.Dark : Microsoft.UI.Xaml.ElementTheme.Default;
+        var visual = Tabs.XamlRoot?.Content as FrameworkElement;
+        if (visual != null) visual.RequestedTheme = requested;
+    }
+
+    private void ShowSettings()
+    {
+        var panel = new StackPanel { Spacing = 12, MinWidth = 520 };
+
+        var homepage = new TextBox { Header = "主页地址（启动、新标签页使用）", Text = preferences.Homepage, PlaceholderText = DefaultHomepage };
+        var homepageStatus = new TextBlock { Opacity = 0.7, FontSize = 12 };
+        var homepageButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var saveHomepage = new Button { Content = "保存主页" };
+        saveHomepage.Click += async (_, _) =>
+        {
+            var value = NormalizeHomepage(homepage.Text);
+            if (value == null) { homepageStatus.Text = "请输入有效的网址，例如 https://www.baidu.com/（可省略 https://）。"; return; }
+            homepage.Text = value; preferences.Homepage = value;
+            await SavePreferencesAsync();
+            homepageStatus.Text = "主页已保存，将在启动和新标签页中生效。";
+        };
+        var currentHomepage = new Button { Content = "使用当前页" };
+        currentHomepage.Click += async (_, _) =>
+        {
+            var url = Browser?.CoreWebView2?.Source;
+            if (!IsSafeWebUrl(url)) { homepageStatus.Text = "当前页面不是可设为主页的网页。"; return; }
+            homepage.Text = url; preferences.Homepage = url;
+            await SavePreferencesAsync();
+            homepageStatus.Text = "已将当前页设为主页。";
+        };
+        var defaultHomepage = new Button { Content = "恢复默认" };
+        defaultHomepage.Click += async (_, _) =>
+        {
+            homepage.Text = preferences.Homepage = DefaultHomepage;
+            await SavePreferencesAsync();
+            homepageStatus.Text = "已恢复默认主页。";
+        };
+        homepageButtons.Children.Add(saveHomepage); homepageButtons.Children.Add(currentHomepage); homepageButtons.Children.Add(defaultHomepage);
+
+        string[] searchPrefixes = { "https://www.baidu.com/s?wd=", "https://cn.bing.com/search?q=", "https://www.google.com/search?q=", "https://www.sogou.com/web?query=", "https://www.so.com/s?q=" };
+        string[] searchNames = { "百度", "必应", "谷歌", "搜狗", "360" };
+        int searchIndex = Math.Max(0, Array.FindIndex(searchPrefixes, prefix => SearchUrl.Contains(prefix.Replace("https://", "").Split('/')[0])));
+        var search = new ComboBox { Header = "默认搜索引擎", ItemsSource = searchNames, SelectedIndex = searchIndex };
+        search.SelectionChanged += async (_, _) => { preferences.SearchUrl = searchPrefixes[Math.Max(0, search.SelectedIndex)]; await SavePreferencesAsync(); };
+
+        var theme = new ComboBox { Header = "应用主题", ItemsSource = new[] { "跟随系统", "浅色", "深色" }, SelectedIndex = Math.Clamp(preferences.Theme, 0, 2) };
+        theme.SelectionChanged += async (_, _) => { preferences.Theme = theme.SelectedIndex; SetAppTheme(theme.SelectedIndex); await SavePreferencesAsync(); };
+
+        var startup = new ComboBox { Header = "启动浏览器时", ItemsSource = new[] { "打开主页", "恢复上次的标签页" }, SelectedIndex = preferences.StartupMode == "restore" ? 1 : 0 };
+        startup.SelectionChanged += async (_, _) => { preferences.StartupMode = startup.SelectedIndex == 1 ? "restore" : "homepage"; await SavePreferencesAsync(); };
+        var newTabMode = new ComboBox { Header = "新建标签页时", ItemsSource = new[] { "打开主页", "打开空白页", "由扩展控制（替换新标签页）", "内置快速拨号页" }, SelectedIndex = preferences.NewTabMode == "blank" ? 1 : preferences.NewTabMode == "extension" ? 2 : preferences.NewTabMode == "builtin" ? 3 : 0 };
+        var newTabHint = new TextBlock { Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        void UpdateNewTabHint() => newTabHint.Text = NewTabOverrideRecord is ExtensionRecord provider
+            ? "当前新标签页由扩展“" + provider.Name + "”提供。"
+            : preferences.NewTabMode == "builtin"
+                ? "使用浏览器内置的快速拨号新标签页（搜索框 + 常用站点）。"
+                : "当前没有扩展声明新标签页。安装带 chrome_url_overrides.newtab 的扩展后，可在“扩展”面板中点“设为新标签页”。";
+        UpdateNewTabHint();
+        newTabMode.SelectionChanged += async (_, _) =>
+        {
+            preferences.NewTabMode = newTabMode.SelectedIndex == 3 ? "builtin" : newTabMode.SelectedIndex == 2 ? "extension" : newTabMode.SelectedIndex == 1 ? "blank" : "homepage";
+            await SavePreferencesAsync();
+            UpdateNewTabHint();
+        };
+
+        var showTabs = new ToggleSwitch { Header = "显示标签栏", IsOn = preferences.ShowTabs };
+        var showStatus = new ToggleSwitch { Header = "显示状态信息", IsOn = preferences.ShowStatus };
+        var showBookmarks = new ToggleSwitch { Header = "显示书签栏", IsOn = preferences.ShowBookmarks };
+        showTabs.Toggled += async (_, _) => { preferences.ShowTabs = showTabs.IsOn; Tabs.Visibility = showTabs.IsOn ? Visibility.Visible : Visibility.Collapsed; await SavePreferencesAsync(); };
+        showStatus.Toggled += async (_, _) => { preferences.ShowStatus = showStatus.IsOn; Status.Visibility = showStatus.IsOn ? Visibility.Visible : Visibility.Collapsed; await SavePreferencesAsync(); };
+        showBookmarks.Toggled += async (_, _) => { preferences.ShowBookmarks = showBookmarks.IsOn; UpdateBookmarkBarVisibility(); await SavePreferencesAsync(); };
+
+        ContentDialog settingsDialog = null;
+        var shortcutsButton = new Button { Content = "自定义键盘快捷键…" };
+        shortcutsButton.Click += (_, _) =>
+        {
+            settingsDialog?.Hide();
+            RunAfterDialogCloses(ShowShortcutsDialog);
+        };
+        var wizardButton = new Button { Content = "重新运行首次设置向导…" };
+        wizardButton.Click += (_, _) =>
+        {
+            settingsDialog?.Hide();
+            RunAfterDialogCloses(() => _ = ShowSetupWizardAsync());
+        };
+
+        // ---- 下载 ----
+        var askDownloadLocation = new ToggleSwitch { Header = "每次下载前询问保存位置", IsOn = preferences.AskDownloadLocation };
+        askDownloadLocation.Toggled += async (_, _) => { preferences.AskDownloadLocation = askDownloadLocation.IsOn; DownloadManager.AskEachTime = askDownloadLocation.IsOn; await SavePreferencesAsync(); };
+        var downloadFolderText = new TextBlock { Text = string.IsNullOrWhiteSpace(preferences.DownloadFolder) ? "未指定（使用系统“下载”文件夹）" : preferences.DownloadFolder, FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+        var chooseFolder = new Button { Content = "选择默认下载文件夹…" };
+        chooseFolder.Click += async (_, _) =>
+        {
+            try
+            {
+                var picker = new FolderPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+                picker.FileTypeFilter.Add("*");
+                InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder == null) return;
+                preferences.DownloadFolder = folder.Path;
+                DownloadManager.DefaultFolder = folder.Path;
+                downloadFolderText.Text = folder.Path;
+                await SavePreferencesAsync();
+            }
+            catch (Exception ex) { await ShowMessageAsync("选择文件夹失败", ex.Message); }
+        };
+
+        // ---- 更新 ----
+        string[] sourceTags = { "github", "gitee" }, sourceNames = { "GitHub 源", "Gitee 源" };
+        var updateSource = new ComboBox { Header = "更新源", ItemsSource = sourceNames, SelectedIndex = Math.Max(0, Array.IndexOf(sourceTags, preferences.UpdateSource)), HorizontalAlignment = HorizontalAlignment.Stretch };
+        updateSource.SelectionChanged += async (_, _) => { preferences.UpdateSource = sourceTags[Math.Max(0, updateSource.SelectedIndex)]; await SavePreferencesAsync(); };
+        string[] frequencyTags = { "startup", "daily", "monthly", "quarterly", "never" };
+        string[] frequencyNames = { "每次启动时检查", "每天检查一次", "每月检查一次", "每季度检查一次", "不自动检查" };
+        var updateFrequency = new ComboBox { Header = "自动检查更新", ItemsSource = frequencyNames, SelectedIndex = Math.Max(0, Array.IndexOf(frequencyTags, preferences.UpdateFrequency)), HorizontalAlignment = HorizontalAlignment.Stretch };
+        updateFrequency.SelectionChanged += async (_, _) => { preferences.UpdateFrequency = frequencyTags[Math.Max(0, updateFrequency.SelectedIndex)]; await SavePreferencesAsync(); };
+        var checkUpdate = new Button { Content = "立即检查更新" };
+        checkUpdate.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = CheckForUpdatesAsync(true)); };
+        var updateHint = new TextBlock { Text = "当前版本 v" + AppVersion + "。更新源为 GitHub / Gitee 的官方 Release：发现新版本后自动下载，exe/msi 安装包在倒计时后自动安装并重启；若发布的是 zip 等压缩包，下载完成后会打开所在文件夹由您手动覆盖。仓库暂无 Release 或网络受限时会明确提示。", FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+
+        var exportConfig = new Button { Content = "导出配置…" };
+        exportConfig.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = ExportConfigurationAsync()); };
+
+        var clearHistory = new Button { Content = "清除历史记录" };
+        clearHistory.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Status.Text = "历史记录已清除。"; };
+        var permissionsButton = new Button { Content = "查看／清空站点权限规则" };
+        permissionsButton.Click += async (_, _) =>
+        {
+            var rules = LoadPermissionRules();
+            var list = new StackPanel { Spacing = 6 };
+            foreach (var rule in rules.OrderBy(pair => pair.Key)) list.Children.Add(new TextBlock { Text = rule.Key + " · " + (rule.Value ? "允许" : "拒绝"), TextWrapping = TextWrapping.Wrap });
+            if (rules.Count == 0) list.Children.Add(new TextBlock { Text = "没有已保存规则。" });
+            list.Children.Add(new Button { Content = "清空全部权限规则", Name = "ClearRules" });
+            var ruleDialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "站点权限", Content = new ScrollViewer { Content = list, MaxHeight = 400 }, PrimaryButtonText = "关闭", SecondaryButtonText = "清空", CloseButtonText = "取消" };
+            if (await ruleDialog.ShowAsync() == ContentDialogResult.Secondary) { await SaveListAsync("permissions.json", Array.Empty<PermissionRule>()); Status.Text = "站点权限规则已清空；当前已授予的 WebView2 权限不会因此撤销。"; }
+        };
+        var clearData = new Button { Content = "清除 Cookie 与缓存…" };
+        clearData.Click += async (_, _) =>
+        {
+            var result = await new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "清除浏览数据", Content = "將清除当前 WebView2 profile 的站点数据；登录状态也会被清除。", PrimaryButtonText = "清除", CloseButtonText = "取消" }.ShowAsync();
+            if (result == ContentDialogResult.Primary) { try { await Browser.CoreWebView2.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllProfile); Status.Text = "已清除 WebView2 浏览数据。"; } catch (Exception ex) { await ShowMessageAsync("清除失败", ex.Message); } }
+        };
+
+        // ---- 外观：字体大小 ----
+        var fontSize = new ComboBox { Header = "网页字体大小", ItemsSource = new[] { "小", "标准", "大", "特大" }, SelectedIndex = Math.Clamp(preferences.FontSize, 0, 3), HorizontalAlignment = HorizontalAlignment.Stretch };
+        fontSize.SelectionChanged += async (_, _) => { preferences.FontSize = Math.Max(0, fontSize.SelectedIndex); ApplyFontSize(); await SavePreferencesAsync(); };
+
+        // ---- 隐私与安全 ----
+        var adBlock = new ToggleSwitch { Header = "广告 / 跟踪拦截（内置规则）", IsOn = preferences.AdBlockEnabled };
+        adBlock.Toggled += async (_, _) => { preferences.AdBlockEnabled = adBlock.IsOn; AdBlocker.Enabled = adBlock.IsOn; await SavePreferencesAsync(); };
+        var adList = new Button { Content = "高级：你阻止的广告…" };
+        adList.Click += (_, _) => ShowBlockedAdsDialog();
+        var protectionReport = new Button { Content = "查看保护报告" };
+        protectionReport.Click += (_, _) => ShowProtectionReport();
+        string[] cookieTags = { "none", "thirdparty", "all" };
+        string[] cookieNames = { "不阻止 Cookie", "仅阻止第三方 Cookie", "阻止所有 Cookie" };
+        var cookiePolicy = new ComboBox { Header = "Cookie 设置", ItemsSource = cookieNames, SelectedIndex = Math.Max(0, Array.IndexOf(cookieTags, preferences.CookiePolicy)), HorizontalAlignment = HorizontalAlignment.Stretch };
+        cookiePolicy.SelectionChanged += async (_, _) => { preferences.CookiePolicy = cookieTags[Math.Clamp(cookiePolicy.SelectedIndex, 0, 2)]; if (preferences.CookiePolicy == "all" && Browser?.CoreWebView2 != null) ClearAllCookies(Browser.CoreWebView2); await SavePreferencesAsync(); };
+        var webInspector = new Button { Content = "打开 Web 检查器（开发者工具）" };
+        webInspector.Click += (_, _) => { try { Browser?.CoreWebView2?.OpenDevToolsWindow(); } catch (Exception ex) { _ = ShowMessageAsync("无法打开检查器", ex.Message); } };
+        var clearBrowsing = new Button { Content = "清除浏览数据…" };
+        clearBrowsing.Click += (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = ShowClearBrowsingDialog()); };
+        var errorReport = new ToggleSwitch { Header = "自动上传错误报告到更新源 Issue", IsOn = preferences.ErrorReportUpload };
+        errorReport.Toggled += async (_, _) => { preferences.ErrorReportUpload = errorReport.IsOn; ErrorReporter.Enabled = errorReport.IsOn; await SavePreferencesAsync(); };
+
+        // ---- 密码管理器 ----
+        var helloVault = new ToggleSwitch { Header = "查看密码时优先使用 Windows Hello", IsOn = preferences.HelloForVault };
+        helloVault.Toggled += async (_, _) => { preferences.HelloForVault = helloVault.IsOn; await SavePreferencesAsync(); };
+        var passwordManager = new Button { Content = "打开密码管理器…" };
+        passwordManager.Click += (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = ShowPasswordManagerAsync()); };
+
+        panel.Children.Add(new TextBlock { Text = "启动与主页", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        panel.Children.Add(homepage); panel.Children.Add(homepageButtons); panel.Children.Add(homepageStatus);
+        panel.Children.Add(startup); panel.Children.Add(newTabMode); panel.Children.Add(newTabHint);
+        panel.Children.Add(new TextBlock { Text = "搜索与外观", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(search); panel.Children.Add(theme); panel.Children.Add(fontSize);
+        panel.Children.Add(showTabs); panel.Children.Add(showStatus); panel.Children.Add(showBookmarks);
+        panel.Children.Add(new TextBlock { Text = "标签休眠：后台标签闲置约 15 分钟后自动释放内存，重新选中时自动恢复。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
+        panel.Children.Add(new TextBlock { Text = "快捷键与向导", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(shortcutsButton); panel.Children.Add(wizardButton);
+        panel.Children.Add(new TextBlock { Text = "下载", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(askDownloadLocation); panel.Children.Add(chooseFolder); panel.Children.Add(downloadFolderText);
+        panel.Children.Add(new TextBlock { Text = "更新", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(updateSource); panel.Children.Add(updateFrequency); panel.Children.Add(checkUpdate); panel.Children.Add(updateHint);
+        panel.Children.Add(new TextBlock { Text = "配置与数据", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(exportConfig);
+        panel.Children.Add(new TextBlock { Text = "隐私与安全", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(errorReport);
+        panel.Children.Add(clearBrowsing);
+        panel.Children.Add(adBlock); panel.Children.Add(adList); panel.Children.Add(protectionReport);
+        panel.Children.Add(cookiePolicy); panel.Children.Add(webInspector);
+        panel.Children.Add(new TextBlock { Text = "密码管理器", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(helloVault); panel.Children.Add(passwordManager);
+        panel.Children.Add(new TextBlock { Text = "隐私浏览", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(new TextBlock { Text = "独立 WebView2 配置文件与普通窗口隔离；关闭时删除该配置目录。下载文件单独保留。", TextWrapping = TextWrapping.Wrap });
+        var privateWindow = new Button { Content = "打开隐私窗口" };
+        privateWindow.Click += (_, _) => CreatePrivateWindow(); panel.Children.Add(privateWindow); panel.Children.Add(permissionsButton); panel.Children.Add(clearHistory); panel.Children.Add(clearData);
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "设置", Content = new ScrollViewer { Content = panel, MaxHeight = 600 }, CloseButtonText = "关闭" };
+        settingsDialog = dialog;
+        BuildExtraSettings(panel, settingsDialog);
+        BuildAiSettings(panel, settingsDialog);
+        _ = dialog.ShowAsync();
+    }
+
+    private void RunAfterDialogCloses(Action action) =>
+        PageArea.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => action());
+
+    private async Task ShowSetupWizardAsync()
+    {
+        var host = new Grid();
+        var steps = new List<StackPanel>();
+        int currentStep = 0;
+
+        var step1 = new StackPanel { Spacing = 10 };
+        step1.Children.Add(new TextBlock { Text = "欢迎使用晁光高速浏览器。第 1 步：设置主页。", TextWrapping = TextWrapping.Wrap });
+        var homepageBox = new TextBox { Header = "主页地址", Text = preferences.Homepage };
+        var homepageHint = new TextBlock { Opacity = 0.7, FontSize = 12 };
+        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var (label, url) in new[] { ("使用百度", "https://www.baidu.com/"), ("使用必应", "https://cn.bing.com/"), ("使用谷歌", "https://www.google.com/") })
+        {
+            var button = new Button { Content = label };
+            var target = url; button.Click += (_, _) => homepageBox.Text = target;
+            presetRow.Children.Add(button);
+        }
+        step1.Children.Add(homepageBox); step1.Children.Add(presetRow); step1.Children.Add(homepageHint);
+
+        var step2 = new StackPanel { Spacing = 10 };
+        step2.Children.Add(new TextBlock { Text = "第 2 步：选择搜索引擎与外观。", TextWrapping = TextWrapping.Wrap });
+        var wizardSearch = new ComboBox { Header = "默认搜索引擎", ItemsSource = new[] { "百度", "必应", "谷歌", "搜狗", "360" }, SelectedIndex = 0 };
+        var wizardTheme = new ComboBox { Header = "应用主题", ItemsSource = new[] { "跟随系统", "浅色", "深色" }, SelectedIndex = Math.Clamp(preferences.Theme, 0, 2) };
+        step2.Children.Add(wizardSearch); step2.Children.Add(wizardTheme);
+
+        var step3 = new StackPanel { Spacing = 10 };
+        step3.Children.Add(new TextBlock { Text = "第 3 步：启动方式与界面。", TextWrapping = TextWrapping.Wrap });
+        var wizardStartup = new ComboBox { Header = "启动时", ItemsSource = new[] { "打开主页", "恢复上次标签页" }, SelectedIndex = preferences.StartupMode == "restore" ? 1 : 0 };
+        var wizardNewTab = new ComboBox { Header = "新建标签页", ItemsSource = new[] { "打开主页", "空白页", "由扩展控制（如有）", "内置快速拨号页" }, SelectedIndex = preferences.NewTabMode == "blank" ? 1 : preferences.NewTabMode == "extension" ? 2 : preferences.NewTabMode == "builtin" ? 3 : 0 };
+        var wizardBookmarks = new ToggleSwitch { Header = "显示书签栏", IsOn = preferences.ShowBookmarks };
+        var wizardStatus = new ToggleSwitch { Header = "显示状态信息", IsOn = preferences.ShowStatus };
+        var wizardFindBar = new ToggleSwitch { Header = "启用页面内悬浮查找条", IsOn = preferences.FindBarEnabled };
+        step3.Children.Add(wizardStartup); step3.Children.Add(wizardNewTab); step3.Children.Add(wizardBookmarks); step3.Children.Add(wizardStatus); step3.Children.Add(wizardFindBar);
+
+        var step4 = new StackPanel { Spacing = 8 };
+        step4.Children.Add(new TextBlock { Text = "第 4 步：快捷键一览。完成后可在“设置 → 自定义键盘快捷键”中随时修改。", TextWrapping = TextWrapping.Wrap });
+        foreach (var action in ShortcutActions) step4.Children.Add(new TextBlock { Text = action.Name + "：" + FormatGesture(GetShortcut(action.Id)) });
+        step4.Children.Add(new TextBlock { Text = "点击“完成”后立即保存。", Opacity = 0.7, FontSize = 12 });
+
+        var step5 = new StackPanel { Spacing = 8 };
+        step5.Children.Add(new TextBlock { Text = "第 5 步：AI 侧边助手（可选）。自带接口地址与密钥，可留空跳过；之后可在“设置 → AI 侧边助手”调整或关闭。未填写地址或密钥时不会启用、不发起任何请求。", TextWrapping = TextWrapping.Wrap });
+        var wizardAiEnable = new ToggleSwitch { Header = "启用 AI 侧边助手", IsOn = false };
+        var wizardAiEndpoint = new TextBox { Header = "接口地址（OpenAI 兼容，如 https://api.openai.com/v1）", PlaceholderText = "留空则不启用" };
+        var wizardAiKey = new PasswordBox { Header = "API 密钥", PlaceholderText = "留空则不启用" };
+        var wizardAiModel = new TextBox { Header = "模型名称", Text = "gpt-4o-mini" };
+        step5.Children.Add(wizardAiEnable); step5.Children.Add(wizardAiEndpoint); step5.Children.Add(wizardAiKey); step5.Children.Add(wizardAiModel);
+
+        steps.Add(step1); steps.Add(step2); steps.Add(step3); steps.Add(step4); steps.Add(step5);
+        foreach (var step in steps) { step.Visibility = Visibility.Collapsed; host.Children.Add(step); }
+
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "首次使用设置（1/4）", Content = new ScrollViewer { Content = host, MaxHeight = 560 }, PrimaryButtonText = "下一步", CloseButtonText = "跳过" };
+        void ShowStep(int index)
+        {
+            currentStep = Math.Clamp(index, 0, steps.Count - 1);
+            for (int i = 0; i < steps.Count; i++) steps[i].Visibility = i == currentStep ? Visibility.Visible : Visibility.Collapsed;
+            dialog.Title = "首次使用设置（" + (currentStep + 1) + "/" + steps.Count + "）";
+            dialog.PrimaryButtonText = currentStep == steps.Count - 1 ? "完成" : "下一步";
+            dialog.SecondaryButtonText = currentStep == 0 ? null : "上一步";
+        }
+        ShowStep(0);
+
+        async Task ApplyAsync()
+        {
+            var value = NormalizeHomepage(homepageBox.Text) ?? preferences.Homepage;
+            if (homepageBox.Text != value) homepageBox.Text = value;
+            preferences.Homepage = value;
+            string[] searchPrefixes = { "https://www.baidu.com/s?wd=", "https://cn.bing.com/search?q=", "https://www.google.com/search?q=", "https://www.sogou.com/web?query=", "https://www.so.com/s?q=" };
+            preferences.SearchUrl = searchPrefixes[Math.Max(0, wizardSearch.SelectedIndex)];
+            preferences.Theme = wizardTheme.SelectedIndex;
+            preferences.StartupMode = wizardStartup.SelectedIndex == 1 ? "restore" : "homepage";
+            preferences.NewTabMode = wizardNewTab.SelectedIndex == 3 ? "builtin" : wizardNewTab.SelectedIndex == 2 ? "extension" : wizardNewTab.SelectedIndex == 1 ? "blank" : "homepage";
+            preferences.ShowBookmarks = wizardBookmarks.IsOn;
+            preferences.ShowStatus = wizardStatus.IsOn;
+            preferences.FindBarEnabled = wizardFindBar.IsOn;
+            preferences.AiEnabled = wizardAiEnable.IsOn;
+            preferences.AiEndpoint = wizardAiEndpoint.Text?.Trim() ?? "";
+            preferences.AiApiKey = wizardAiKey.Password ?? "";
+            preferences.AiModel = string.IsNullOrWhiteSpace(wizardAiModel.Text) ? "gpt-4o-mini" : wizardAiModel.Text.Trim();
+            preferences.WizardCompleted = true;
+            ApplyPreferences();
+            await SavePreferencesAsync();
+        }
+
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            if (currentStep == 0)
+            {
+                var normalized = NormalizeHomepage(homepageBox.Text);
+                if (normalized == null) { homepageHint.Text = "请输入有效网址，例如 https://www.baidu.com/（可省略 https://）。"; return; }
+                homepageBox.Text = normalized;
+            }
+            if (currentStep < steps.Count - 1) { ShowStep(currentStep + 1); return; }
+            await ApplyAsync();
+            dialog.Hide();
+        };
+        dialog.SecondaryButtonClick += (_, args) => { args.Cancel = true; if (currentStep > 0) ShowStep(currentStep - 1); };
+
+        await dialog.ShowAsync();
+        if (!preferences.WizardCompleted) { preferences.WizardCompleted = true; await SavePreferencesAsync(); }
+        Status.Text = "首次设置已完成，可随时在“设置”中调整。";
+    }
+
+    private void ShowShortcutsDialog()
+    {
+        var panel = new StackPanel { Spacing = 8, MinWidth = 560 };
+        var gestureLabels = new Dictionary<string, TextBlock>();
+        foreach (var action in ShortcutActions)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new TextBlock { Text = action.Name, Width = 150, VerticalAlignment = VerticalAlignment.Center });
+            var gesture = new TextBlock { Text = FormatGesture(GetShortcut(action.Id)), Width = 170, VerticalAlignment = VerticalAlignment.Center };
+            gestureLabels[action.Id] = gesture;
+            row.Children.Add(gesture);
+            var edit = new Button { Content = "修改" };
+            var id = action.Id; var name = action.Name;
+            edit.Click += async (_, _) =>
+            {
+                var captured = await CaptureShortcutAsync(name);
+                if (captured == null) return;
+                foreach (var other in ShortcutActions)
+                {
+                    if (other.Id == id) continue;
+                    var existing = GetShortcut(other.Id);
+                    if (existing.Key == captured.Key && existing.Ctrl == captured.Ctrl && existing.Shift == captured.Shift && existing.Alt == captured.Alt)
+                    {
+                        await ShowMessageAsync("快捷键冲突", "该组合已被“" + other.Name + "”使用，请换一个。");
+                        return;
+                    }
+                }
+                preferences.Shortcuts[id] = captured;
+                await SavePreferencesAsync();
+                gestureLabels[id].Text = FormatGesture(captured);
+                Status.Text = "快捷键“" + name + "”已更新。";
+            };
+            row.Children.Add(edit);
+            panel.Children.Add(row);
+        }
+        panel.Children.Add(new TextBlock { Text = "提示：网页内容获得焦点时，浏览器快捷键不会拦截网页自身的按键。", Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "自定义键盘快捷键", Content = new ScrollViewer { Content = panel, MaxHeight = 480 }, PrimaryButtonText = "关闭", SecondaryButtonText = "全部恢复默认" };
+        dialog.SecondaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            foreach (var action in ShortcutActions) preferences.Shortcuts[action.Id] = DefaultShortcut(action.Id);
+            await SavePreferencesAsync();
+            foreach (var pair in gestureLabels) pair.Value.Text = FormatGesture(GetShortcut(pair.Key));
+            Status.Text = "快捷键已恢复默认。";
+        };
+        _ = dialog.ShowAsync();
+    }
+
+    private async Task<ShortcutDefinition> CaptureShortcutAsync(string actionName)
+    {
+        ShortcutDefinition captured = null;
+        var hint = new TextBlock { Text = "请按下新的快捷键组合（需包含 Ctrl 或 Alt，或使用 F1–F12）。", TextWrapping = TextWrapping.Wrap };
+        var preview = new TextBox { Text = "等待按键…", IsReadOnly = true, FontSize = 16 };
+        var panel = new StackPanel { Spacing = 10, MinWidth = 360 };
+        panel.Children.Add(new TextBlock { Text = "为“" + actionName + "”录制快捷键" });
+        panel.Children.Add(preview); panel.Children.Add(hint);
+        panel.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, e) =>
+        {
+            if (e.Key is Windows.System.VirtualKey.Control or Windows.System.VirtualKey.Shift or Windows.System.VirtualKey.Menu or Windows.System.VirtualKey.Escape) return;
+            bool control = IsKeyDown(Windows.System.VirtualKey.Control);
+            bool shift = IsKeyDown(Windows.System.VirtualKey.Shift);
+            bool alt = IsKeyDown(Windows.System.VirtualKey.Menu);
+            bool functionKey = (int)e.Key >= (int)Windows.System.VirtualKey.F1 && (int)e.Key <= (int)Windows.System.VirtualKey.F12;
+            if (!control && !alt && !functionKey) { hint.Text = "请至少包含 Ctrl 或 Alt，或使用 F1–F12 功能键。"; return; }
+            captured = new ShortcutDefinition { Key = (int)e.Key, Ctrl = control, Shift = shift, Alt = alt };
+            preview.Text = FormatGesture(captured);
+            hint.Text = "已录制，点击“确定”应用。";
+            e.Handled = true;
+        }), true);
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "录制快捷键", Content = panel, PrimaryButtonText = "确定", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+        preview.Loaded += (_, _) => preview.Focus(FocusState.Programmatic);
+        await dialog.ShowAsync();
+        return captured;
+    }
+
+    private void CreatePrivateWindow()
+    {
+        try
+        {
+            var window = new MainWindow(true);
+            window.Activate();
+            _ = window.InitializeBrowserAsync();
+        }
+        catch (Exception ex) { _ = ShowMessageAsync("打开隐私窗口失败", ex.Message); }
+    }
+
+    private async Task ConfirmPrivateNavigationAsync(ContentDialog dialog, string target)
+    {
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary) { privateConfirmed = true; Browser?.CoreWebView2?.Navigate(target); }
+    }
+
+    private bool IsSearchInput(string input)
+    {
+        input = (input ?? "").Trim();
+        if (input.Length == 0 || input == "about:blank") return false;
+        if (IsExtensionUrl(input)) return false;
+        if (Uri.TryCreate(input, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https")) return false;
+        if (!input.Any(char.IsWhiteSpace) && !input.Contains("://") && (input.Contains('.') || input.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)) && Uri.TryCreate("https://" + input, UriKind.Absolute, out _)) return false;
+        return true;
+    }
+
+    private void RememberSearch(string query)
+    {
+        query = (query ?? "").Trim();
+        if (query.Length == 0) return;
+        searchQueries.RemoveAll(q => string.Equals(q, query, StringComparison.OrdinalIgnoreCase));
+        searchQueries.Insert(0, query);
+        if (searchQueries.Count > 30) searchQueries.RemoveRange(30, searchQueries.Count - 30);
+        _ = SaveListAsync("search-history.json", searchQueries);
+    }
+
+    private void SearchHistory_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new MenuFlyout();
+        foreach (var query in searchQueries.Take(25))
+        {
+            var item = new MenuFlyoutItem { Text = query, Icon = MenuIcon("") };
+            string text = query;
+            item.Click += (_, _) => { Address.Text = text; NavigateAddress(); };
+            menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "暂无搜索记录", IsEnabled = false });
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var clear = new MenuFlyoutItem { Text = "清除搜索记录" };
+        clear.Click += async (_, _) => { searchQueries.Clear(); await SaveListAsync("search-history.json", searchQueries); Status.Text = "搜索记录已清除。"; };
+        menu.Items.Add(clear);
+        menu.ShowAt((FrameworkElement)(sender ?? Tabs));
+    }
+
+    private void NavigateAddress()
+    {
+        if (Browser?.CoreWebView2 == null) return;
+        string input = Address.Text;
+        if (IsSearchInput(input)) RememberSearch(input);
+        string target = Resolve(input);
+        if (privateMode && !privateConfirmed)
+        {
+            _ = ConfirmPrivateNavigationAsync(new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "隐私浏览提示", Content = "此窗口使用独立浏览器配置文件；关闭时会删除该配置。下载文件会保留。", PrimaryButtonText = "继续", CloseButtonText = "取消" }, target);
+            return;
+        }
+        Browser.CoreWebView2.Navigate(target);
+    }
+
+    private void Address_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; NavigateAddress(); }
+    }
+
+    private async void PrintPreview_Click(object sender, RoutedEventArgs e) => await PrintAsync(CoreWebView2PrintDialogKind.Browser);
+    private async void SystemPrint_Click(object sender, RoutedEventArgs e) => await PrintAsync(CoreWebView2PrintDialogKind.System);
+    private async Task PrintAsync(CoreWebView2PrintDialogKind kind)
+    {
+        try
+        {
+            if (Browser.CoreWebView2 == null) throw new InvalidOperationException("浏览器还未初始化。");
+            Browser.CoreWebView2.ShowPrintUI(kind);
+        }
+        catch (Exception ex) { await ShowMessageAsync("打印失败", ex.Message); }
+    }
+
+    private async void QrCode_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string url = Browser.CoreWebView2?.Source;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+                throw new InvalidOperationException("请先打开一个网页。");
+            using var generator = new QRCodeGenerator();
+            using var data = generator.CreateQrCode(url, QRCodeGenerator.ECCLevel.Q);
+            using var qr = new PngByteQRCode(data);
+            byte[] png = qr.GetGraphic(10);
+            using var stream = new MemoryStream(png);
+            var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+            await bitmap.SetSourceAsync(stream.AsRandomAccessStream());
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Browser.XamlRoot, Title = "网页二维码",
+                Content = new Image { Source = bitmap, Width = 280, Height = 280 },
+                PrimaryButtonText = "保存 PNG", CloseButtonText = "关闭"
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            var picker = new FileSavePicker { SuggestedFileName = "网页二维码" };
+            picker.FileTypeChoices.Add("PNG 图片", new List<string> { ".png" });
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSaveFileAsync();
+            if (file != null) await File.WriteAllBytesAsync(file.Path, png);
+        }
+        catch (Exception ex) { await ShowMessageAsync("生成二维码失败", ex.Message); }
+    }
+
+    private async void SavePdf_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (Browser.CoreWebView2 == null) throw new InvalidOperationException("浏览器还未初始化。");
+            var picker = new FileSavePicker { SuggestedFileName = "网页", SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
+            picker.FileTypeChoices.Add("PDF 文档", new List<string> { ".pdf" });
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            bool saved = await Browser.CoreWebView2.PrintToPdfAsync(file.Path, null);
+            if (!saved) await ShowMessageAsync("保存失败", "WebView2 未能生成 PDF。");
+        }
+        catch (Exception ex) { await ShowMessageAsync("保存 PDF 失败", ex.Message); }
+    }
+
+    private void Extensions_Click(object sender, RoutedEventArgs e) => _ = ShowExtensionsAsync();
+
+    private async Task ImportCrxAsync()
+    {
+        var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+        picker.FileTypeFilter.Add(".crx");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var file = await picker.PickSingleFileAsync();
+        if (file == null) return;
+        string target = null;
+        bool installed = false;
+        try
+        {
+            string root = Path.Combine(appDataPath, "Extensions");
+            Directory.CreateDirectory(root);
+            string name = Path.GetFileNameWithoutExtension(file.Name);
+            string safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+            target = Path.Combine(root, safe + "_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(target);
+            using var stream = await file.OpenStreamForReadAsync();
+            using var reader = new BinaryReader(stream);
+            if (new string(reader.ReadChars(4)) != "Cr24") throw new InvalidDataException("不是有效 CRX 文件。");
+            uint version = reader.ReadUInt32();
+            long zipOffset;
+            if (version == 3)
+            {
+                uint headerLength = reader.ReadUInt32();
+                if (headerLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position) throw new InvalidDataException("CRX3 头无效。");
+                zipOffset = stream.Position + headerLength;
+            }
+            else if (version == 2)
+            {
+                uint publicKeyLength = reader.ReadUInt32(); uint signatureLength = reader.ReadUInt32();
+                long headerLength = (long)publicKeyLength + signatureLength;
+                if (publicKeyLength == 0 || signatureLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position)
+                    throw new InvalidDataException("CRX2 头无效。");
+                zipOffset = stream.Position + headerLength;
+            }
+            else throw new InvalidDataException("不支持的 CRX 版本：" + version);
+            if (zipOffset >= stream.Length) throw new InvalidDataException("CRX 内容为空或头损坏。");
+            long payloadLength = stream.Length - zipOffset;
+            if (payloadLength <= 0 || payloadLength > 512L * 1024 * 1024) throw new InvalidDataException("CRX 内容大小超出限制。");
+            string zipPath = target + ".package.zip";
+            try
+            {
+                stream.Position = zipOffset;
+                using (var zipStream = File.Create(zipPath)) stream.CopyTo(zipStream);
+                using (var archive = new ZipArchive(File.OpenRead(zipPath), ZipArchiveMode.Read))
+                {
+                    if (archive.Entries.Count > 10000) throw new InvalidDataException("扩展文件数量过多。");
+                    long totalLength = 0;
+                    foreach (var entry in archive.Entries)
+                    {
+                        totalLength = checked(totalLength + entry.Length);
+                        if (entry.Length > 128L * 1024 * 1024 || totalLength > 512L * 1024 * 1024)
+                            throw new InvalidDataException("扩展解压大小超出限制。");
+                        string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                        if (relative.Contains(':')) throw new InvalidDataException("扩展包含无效文件路径。");
+                        if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(x => x == "..")) throw new InvalidDataException("扩展包含越界文件路径。");
+                        string output = Path.GetFullPath(Path.Combine(target, relative));
+                        if (!output.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("扩展包含越界文件路径。");
+                        if (string.IsNullOrEmpty(Path.GetFileName(output))) { Directory.CreateDirectory(output); continue; }
+                        Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+                        using var src = entry.Open(); using var dst = File.Create(output); src.CopyTo(dst);
+                    }
+                    if (archive.Entries.Count == 0) throw new InvalidDataException("CRX 中没有任何扩展文件。");
+                }
+            }
+            finally { try { File.Delete(zipPath); } catch { } }
+            string manifestPath = Path.Combine(target, "manifest.json");
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(manifestPath));
+            var manifest = doc.RootElement;
+            string extName = manifest.TryGetProperty("name", out var n) ? n.GetString() ?? name : name;
+            string permissions = manifest.TryGetProperty("permissions", out var p) ? p.ToString() : "未声明";
+            string newTabPage = ReadNewTabOverride(manifest);
+            var confirm = new ContentDialog
+            {
+                XamlRoot = Browser.XamlRoot,
+                Title = "安装扩展：" + extName,
+                Content = "版本：" + (manifest.TryGetProperty("version", out var v) ? v.ToString() : "未知") + "\n申请权限：" + permissions + "\n" + (manifest.TryGetProperty("host_permissions", out var h) ? "站点权限：" + h.ToString() : "未声明 host_permissions") + (string.IsNullOrEmpty(newTabPage) ? "" : "\n新标签页：" + newTabPage) + "\n扩展代码可在相应站点运行，请仅安装可信来源文件。",
+                PrimaryButtonText = "安装", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close
+            };
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary) { Directory.Delete(target, true); return; }
+            var extension = await Browser.CoreWebView2.Profile.AddBrowserExtensionAsync(target);
+            installed = true;
+            // AddBrowserExtensionAsync may hand back a provisional id; re-query the profile so the
+            // stored record and the toolbar pin share the stable id GetBrowserExtensionsAsync reports.
+            var canonical = extension;
+            try
+            {
+                var live = await Browser.CoreWebView2.Profile.GetBrowserExtensionsAsync();
+                canonical = live.FirstOrDefault(item => string.Equals(item.Name, extension.Name, StringComparison.OrdinalIgnoreCase)) ?? extension;
+            }
+            catch { }
+            preferences.ExtensionRecords.RemoveAll(record => record.Id == canonical.Id || record.Id == extension.Id || string.Equals(record.Folder, target, StringComparison.OrdinalIgnoreCase));
+            preferences.ExtensionRecords.Add(new ExtensionRecord { Id = canonical.Id, Name = canonical.Name, Folder = target, NewTabPage = newTabPage });
+            await SavePreferencesAsync();
+            await RefreshExtensionUiAsync();
+            await ShowMessageAsync("扩展已安装", $"{canonical.Name}\nID: {canonical.Id}\n扩展已随浏览器常驻；可在“扩展”面板固定到工具栏" + (string.IsNullOrEmpty(newTabPage) ? "。" : "，或设为新标签页。") + " WebView2 只支持 Chrome 扩展 API 的一个子集，并非所有扩展都能完整运行。");
+        }
+        catch (Exception ex)
+        {
+            if (!installed && target != null) try { Directory.Delete(target, true); } catch { }
+            await ShowMessageAsync("扩展安装失败", ex.Message);
+        }
+    }
+
+    private static string ShortExtensionName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "扩展";
+        name = name.Trim();
+        return name.Length <= 10 ? name : name.Substring(0, 10) + "…";
+    }
+
+    private ExtensionRecord GetExtensionRecord(string id) => preferences.ExtensionRecords?.FirstOrDefault(record => record.Id == id);
+
+    private static string ReadNewTabOverride(JsonElement manifest)
+    {
+        if (manifest.TryGetProperty("chrome_url_overrides", out var overrides) && overrides.ValueKind == JsonValueKind.Object
+            && overrides.TryGetProperty("newtab", out var page) && page.ValueKind == JsonValueKind.String)
+            return page.GetString();
+        return null;
+    }
+
+    private bool TryMigrateExtensionRecord(CoreWebView2BrowserExtension extension)
+    {
+        try
+        {
+            string root = Path.Combine(appDataPath, "Extensions");
+            if (!Directory.Exists(root)) return false;
+            foreach (var folder in Directory.EnumerateDirectories(root))
+            {
+                string manifestPath = Path.Combine(folder, "manifest.json");
+                if (!File.Exists(manifestPath)) continue;
+                using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+                var manifest = document.RootElement;
+                string name = manifest.TryGetProperty("name", out var nameElement) ? nameElement.GetString() : null;
+                if (!string.Equals(name, extension.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                preferences.ExtensionRecords.Add(new ExtensionRecord { Id = extension.Id, Name = extension.Name, Folder = folder, NewTabPage = ReadNewTabOverride(manifest), Enabled = extension.IsEnabled });
+                return true;
+            }
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("迁移扩展记录失败：" + ex); }
+        return false;
+    }
+
+    private static bool IsBuiltInExtension(CoreWebView2BrowserExtension extension) =>
+        extension?.Name != null && extension.Name.StartsWith("Microsoft ", StringComparison.OrdinalIgnoreCase);
+
+    private async Task RefreshExtensionUiAsync(CoreWebView2 core = null)
+    {
+        ExtensionPinnedBar.Children.Clear();
+        core ??= Browser?.CoreWebView2;
+        if (privateMode || core == null) { ExtensionPinnedBar.Visibility = Visibility.Collapsed; return; }
+        IReadOnlyList<CoreWebView2BrowserExtension> extensions;
+        try { extensions = (await core.Profile.GetBrowserExtensionsAsync()).Where(item => !IsBuiltInExtension(item)).ToList(); }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("读取扩展失败：" + ex); return; }
+        var ids = extensions.Select(item => item.Id).ToHashSet();
+        bool changed = preferences.PinnedExtensions.RemoveAll(id => !ids.Contains(id)) > 0;
+        foreach (var extension in extensions)
+        {
+            var record = GetExtensionRecord(extension.Id);
+            if (record == null && TryMigrateExtensionRecord(extension)) { changed = true; record = GetExtensionRecord(extension.Id); }
+            if (record != null && record.Enabled != extension.IsEnabled) { record.Enabled = extension.IsEnabled; changed = true; }
+        }
+        if (preferences.ExtensionRecords.RemoveAll(record => !ids.Contains(record.Id)) > 0) changed = true;
+        if (preferences.NewTabMode == "extension" && !ids.Contains(preferences.NewTabOverrideId ?? string.Empty))
+        {
+            preferences.NewTabMode = "homepage";
+            preferences.NewTabOverrideId = null;
+            changed = true;
+            Status.Text = "提供新标签页的扩展已不可用，已回退到主页。";
+        }
+        if (changed) await SavePreferencesAsync();
+        foreach (var extension in extensions.Where(item => preferences.PinnedExtensions.Contains(item.Id)))
+        {
+            var label = new TextBlock { Text = ShortExtensionName(extension.Name), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            content.Children.Add(new FontIcon { Glyph = "\uE7B8", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13 });
+            content.Children.Add(label);
+            var button = new Button { Content = content, Padding = new Thickness(10, 4, 10, 4), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
+            button.Opacity = extension.IsEnabled ? 1.0 : 0.5;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, extension.Name);
+            ToolTipService.SetToolTip(button, extension.Name + "\n" + extension.Id + (extension.IsEnabled ? "" : "\n（已停用）"));
+            var target = extension;
+            button.Click += async (_, _) => await ShowExtensionActionsAsync(target);
+            ExtensionPinnedBar.Children.Add(button);
+        }
+        ExtensionPinnedBar.Visibility = ExtensionPinnedBar.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private FrameworkElement BuildExtensionRow(CoreWebView2BrowserExtension extension)
+    {
+        var panel = new StackPanel { Spacing = 6, Padding = new Thickness(0, 4, 0, 4) };
+        panel.Children.Add(new TextBlock { Text = extension.Name, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = extension.Id, Opacity = 0.6, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        bool updating = false;
+        var enabled = new ToggleSwitch { IsOn = extension.IsEnabled, OnContent = "启用", OffContent = "停用", VerticalAlignment = VerticalAlignment.Center };
+        enabled.Toggled += async (_, _) =>
+        {
+            if (updating) return;
+            updating = true;
+            enabled.IsEnabled = false;
+            try { await extension.EnableAsync(enabled.IsOn); await RefreshExtensionUiAsync(); }
+            catch (Exception ex) { enabled.IsOn = extension.IsEnabled; await ShowMessageAsync("更新扩展失败", ex.Message); }
+            finally { enabled.IsEnabled = true; updating = false; }
+        };
+        var pin = new Microsoft.UI.Xaml.Controls.Primitives.ToggleButton { IsChecked = preferences.PinnedExtensions.Contains(extension.Id), Content = preferences.PinnedExtensions.Contains(extension.Id) ? "已固定" : "固定到工具栏", VerticalAlignment = VerticalAlignment.Center };
+        pin.Click += async (_, _) =>
+        {
+            bool wanted = pin.IsChecked == true;
+            if (wanted) { if (!preferences.PinnedExtensions.Contains(extension.Id)) preferences.PinnedExtensions.Add(extension.Id); }
+            else preferences.PinnedExtensions.Remove(extension.Id);
+            pin.Content = wanted ? "已固定" : "固定到工具栏";
+            await SavePreferencesAsync();
+            await RefreshExtensionUiAsync();
+        };
+        var record = GetExtensionRecord(extension.Id);
+        if (record != null && !string.IsNullOrWhiteSpace(record.NewTabPage))
+        {
+            var useAsNewTab = new Button { Content = preferences.NewTabMode == "extension" && preferences.NewTabOverrideId == extension.Id ? "新标签页：使用中" : "设为新标签页", VerticalAlignment = VerticalAlignment.Center };
+            useAsNewTab.Click += async (_, _) =>
+            {
+                preferences.NewTabMode = "extension";
+                preferences.NewTabOverrideId = extension.Id;
+                useAsNewTab.Content = "新标签页：使用中";
+                await SavePreferencesAsync();
+                await RefreshExtensionUiAsync();
+                Status.Text = "新标签页已改为由扩展“" + extension.Name + "”控制。";
+            };
+            controls.Children.Add(useAsNewTab);
+        }
+        var remove = new Button { Content = "移除", VerticalAlignment = VerticalAlignment.Center };
+        bool confirming = false;
+        remove.Click += async (_, _) =>
+        {
+            if (!confirming) { confirming = true; remove.Content = "确认移除"; return; }
+            remove.IsEnabled = false;
+            try
+            {
+                await extension.RemoveAsync();
+                preferences.PinnedExtensions.Remove(extension.Id);
+                if (record?.Id != null) preferences.PinnedExtensions.Remove(record.Id);
+                preferences.ExtensionRecords.RemoveAll(entry => entry.Id == extension.Id || (record?.Id != null && entry.Id == record.Id) || (record?.Folder != null && string.Equals(entry.Folder, record.Folder, StringComparison.OrdinalIgnoreCase)));
+                if (preferences.NewTabOverrideId == extension.Id || (record?.Id != null && preferences.NewTabOverrideId == record.Id))
+                {
+                    preferences.NewTabOverrideId = null;
+                    if (preferences.NewTabMode == "extension") preferences.NewTabMode = "homepage";
+                }
+                await SavePreferencesAsync();
+                if (record?.Folder != null && record.Folder.StartsWith(Path.Combine(appDataPath, "Extensions") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    try { Directory.Delete(record.Folder, true); } catch { }
+                await RefreshExtensionUiAsync();
+                remove.Content = "已移除";
+            }
+            catch (Exception ex) { confirming = false; remove.Content = "移除"; remove.IsEnabled = true; await ShowMessageAsync("移除扩展失败", ex.Message); }
+        };
+        controls.Children.Add(enabled); controls.Children.Add(pin); controls.Children.Add(remove);
+        panel.Children.Add(controls);
+        return panel;
+    }
+
+    private async Task ShowExtensionActionsAsync(CoreWebView2BrowserExtension extension)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = PageArea.XamlRoot,
+            Title = extension.Name,
+            Content = new ScrollViewer { Content = BuildExtensionRow(extension), MaxHeight = 320 },
+            CloseButtonText = "关闭"
+        };
+        await dialog.ShowAsync();
+        await RefreshExtensionUiAsync();
+    }
+
+    private async Task ShowExtensionsAsync()
+    {
+        if (privateMode) { await ShowMessageAsync("隐私窗口", "隐私窗口使用独立配置文件，不启用扩展。"); return; }
+        if (Browser?.CoreWebView2 == null) { await ShowMessageAsync("扩展", "浏览器尚未初始化，请稍后再试。"); return; }
+        try
+        {
+            var extensions = (await Browser.CoreWebView2.Profile.GetBrowserExtensionsAsync()).Where(item => !IsBuiltInExtension(item)).ToList();
+            var panel = new StackPanel { Spacing = 6, MinWidth = 560 };
+            if (extensions.Count == 0)
+                panel.Children.Add(new TextBlock { Text = "尚未安装扩展。可点击下方“导入 CRX…”安装；安装后会随浏览器常驻，并可从本面板固定到工具栏。", TextWrapping = TextWrapping.Wrap });
+            foreach (var extension in extensions)
+            {
+                panel.Children.Add(BuildExtensionRow(extension));
+                panel.Children.Add(new Border { Height = 1, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.LightGray), Margin = new Thickness(0, 4, 0, 4) });
+            }
+            var dialog = new ContentDialog
+            {
+                XamlRoot = PageArea.XamlRoot,
+                Title = "扩展",
+                Content = new ScrollViewer { Content = panel, MaxHeight = 520 },
+                PrimaryButtonText = "导入 CRX…",
+                CloseButtonText = "关闭"
+            };
+            dialog.PrimaryButtonClick += (dialogSender, args) =>
+            {
+                args.Cancel = true;
+                dialog.Hide();
+                RunAfterDialogCloses(() => { _ = ImportCrxAsync(); });
+            };
+            await dialog.ShowAsync();
+            await RefreshExtensionUiAsync();
+        }
+        catch (Exception ex) { await ShowMessageAsync("读取扩展失败", ex.Message); }
+    }
+
+    // ---------- 隐私与安全：对话框 ----------
+    private async void ShowBlockedAdsDialog()
+    {
+        var blocks = AdBlocker.RecentBlocks;
+        var list = new StackPanel { Spacing = 4, MinWidth = 440 };
+        if (blocks.Count == 0) list.Children.Add(new TextBlock { Text = "暂无已阻止记录。浏览含广告的网站后这里会显示。", TextWrapping = TextWrapping.Wrap });
+        foreach (var b in blocks.Take(100))
+            list.Children.Add(new TextBlock { Text = "[" + b.Kind + "] " + b.Host + "  " + b.At.ToString("HH:mm:ss") + "\n" + b.Url, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "你阻止的广告（最近 100 条）", Content = new ScrollViewer { Content = list, MaxHeight = 420 }, PrimaryButtonText = "清空记录", CloseButtonText = "关闭" };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary) { AdBlocker.ClearRecent(); Status.Text = "已清空阻止记录（保护报告计数保留）。"; }
+    }
+
+    private async void ShowProtectionReport()
+    {
+        var panel = new StackPanel { Spacing = 10, MinWidth = 320 };
+        panel.Children.Add(new TextBlock { Text = "已阻止广告：" + ProtectionStats.Ads + " 次", FontSize = 15 });
+        panel.Children.Add(new TextBlock { Text = "已阻止跟踪器：" + ProtectionStats.Trackers + " 次", FontSize = 15 });
+        panel.Children.Add(new TextBlock { Text = "已阻止访问警告页面：" + ProtectionStats.Warnings + " 次", FontSize = 15 });
+        panel.Children.Add(new TextBlock { Text = "统计自浏览器安装以来累计，保存于本地。", Opacity = 0.7, FontSize = 12 });
+        await new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "保护报告", Content = panel, CloseButtonText = "关闭" }.ShowAsync();
+    }
+
+    private async Task ShowClearBrowsingDialog()
+    {
+        var range = new ComboBox { Header = "时间范围", ItemsSource = new[] { "过去 15 分钟", "过去 1 小时", "过去 24 小时", "过去 7 天", "过去 1 个月" }, SelectedIndex = 2, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var hist = new CheckBox { Content = "浏览历史记录", IsChecked = true };
+        var cookies = new CheckBox { Content = "Cookie 和网站数据", IsChecked = true };
+        var cache = new CheckBox { Content = "缓存的图像和文件", IsChecked = true };
+        var panel = new StackPanel { Spacing = 8, MinWidth = 360 };
+        panel.Children.Add(new TextBlock { Text = "选择要清除的时间范围与数据类型。", Opacity = 0.8, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(range); panel.Children.Add(hist); panel.Children.Add(cookies); panel.Children.Add(cache);
+        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "清除浏览数据", Content = panel, PrimaryButtonText = "清除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (Browser?.CoreWebView2 == null) return;
+        var kinds = (CoreWebView2BrowsingDataKinds)0;
+        if (hist.IsChecked == true) kinds |= CoreWebView2BrowsingDataKinds.BrowsingHistory;
+        if (cookies.IsChecked == true) kinds |= CoreWebView2BrowsingDataKinds.Cookies;
+        if (cache.IsChecked == true) kinds |= CoreWebView2BrowsingDataKinds.DiskCache;
+        if ((int)kinds == 0) { Status.Text = "未选择要清除的数据。"; return; }
+        DateTime end = DateTime.Now;
+        DateTime start = range.SelectedIndex switch { 0 => end.AddMinutes(-15), 1 => end.AddHours(-1), 2 => end.AddHours(-24), 3 => end.AddDays(-7), _ => end.AddMonths(-1) };
+        try
+        {
+            await Browser.CoreWebView2.Profile.ClearBrowsingDataAsync(kinds, start, end);
+            if (hist.IsChecked == true) { history.Clear(); await SaveListAsync("history.json", history); }
+            Status.Text = "已清除所选浏览数据（" + range.SelectedItem + "）。";
+        }
+        catch (Exception ex) { await ShowMessageAsync("清除失败", ex.Message); }
+    }
+
+    // ---------- 密码管理器：对话框 ----------
+    private async Task<bool> TryHelloAsync()
+    {
+        try
+        {
+            var availability = await Windows.Security.Credentials.UI.UserConsentVerifier.CheckAvailabilityAsync();
+            if (availability != Windows.Security.Credentials.UI.UserConsentVerifierAvailability.Available) return false;
+            var result = await Windows.Security.Credentials.UI.UserConsentVerifier.RequestVerificationAsync("验证以查看密码");
+            return result == Windows.Security.Credentials.UI.UserConsentVerificationResult.Verified;
+        }
+        catch { return false; }
+    }
+
+    private async Task ExportKeyAsync()
+    {
+        try
+        {
+            var picker = new FileSavePicker { SuggestedFileName = "chaoguang-vault-key" };
+            picker.FileTypeChoices.Add("随机密钥文件", new List<string> { ".xll" });
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            int n = PasswordVault.ExportKeyFile(file.Path);
+            await ShowMessageAsync("密钥已导出", "已导出非明文随机密钥文件（" + n + " 字节）：\n" + file.Path + "\n\n请妥善保管；这是锁定后恢复查看的唯一凭证，切勿泄露。");
+        }
+        catch (Exception ex) { await ShowMessageAsync("导出失败", ex.Message); }
+    }
+
+    private async Task<bool> ImportKeyAsync()
+    {
+        try
+        {
+            var picker = new FileOpenPicker();
+            picker.FileTypeFilter.Add(".xll");
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSingleFileAsync();
+            if (file == null) return false;
+            if (PasswordVault.ImportKeyFile(file.Path)) { Status.Text = "已导入密钥文件，密码管理器已解锁。"; return true; }
+            await ShowMessageAsync("导入失败", "密钥文件无效或与当前密码库不匹配。");
+            return false;
+        }
+        catch (Exception ex) { await ShowMessageAsync("导入失败", ex.Message); return false; }
+    }
+
+    private async Task<bool> EnsureVaultUnlockedAsync()
+    {
+        if (PasswordVault.IsUnlocked) return true;
+        if (PasswordVault.IsLocked)
+        {
+            var d = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "密码管理器已锁定", Content = new TextBlock { Text = "连续输错主密码 5 次，已锁定无法查看。请导入密钥 .xll 文件才能再次查看。", TextWrapping = TextWrapping.Wrap }, PrimaryButtonText = "导入密钥文件…", CloseButtonText = "取消" };
+            if (await d.ShowAsync() != ContentDialogResult.Primary) return false;
+            return await ImportKeyAsync();
+        }
+        if (preferences.HelloForVault && await TryHelloAsync()) return true;
+        while (true)
+        {
+            var box = new PasswordBox { Header = "主密码", PlaceholderText = "输入主密码" };
+            var d = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "解锁密码管理器", Content = box, PrimaryButtonText = "解锁", CloseButtonText = "取消" };
+            if (await d.ShowAsync() != ContentDialogResult.Primary) return false;
+            var outcome = PasswordVault.Unlock(box.Password);
+            if (outcome == UnlockOutcome.Success) return true;
+            if (outcome == UnlockOutcome.Locked) { await ShowMessageAsync("已锁定", "密码错误次数过多，已锁定。请重新打开密码管理器并导入密钥文件。"); return false; }
+            await ShowMessageAsync("密码错误", "主密码错误，还可尝试 " + Math.Max(0, 5 - PasswordVault.FailedAttempts) + " 次。");
+        }
+    }
+
+    private async Task<bool> VerifyVaultAccessAsync()
+    {
+        if (preferences.HelloForVault && await TryHelloAsync()) return true;
+        var box = new PasswordBox { Header = "请输入主密码以查看", PlaceholderText = "主密码" };
+        var d = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "验证身份", Content = box, PrimaryButtonText = "查看", CloseButtonText = "取消" };
+        if (await d.ShowAsync() != ContentDialogResult.Primary) return false;
+        var outcome = PasswordVault.Unlock(box.Password);
+        if (outcome == UnlockOutcome.Success) return true;
+        if (outcome == UnlockOutcome.Locked) await ShowMessageAsync("已锁定", "密码错误次数过多，已锁定。请导入密钥文件后才能再次查看。");
+        else await ShowMessageAsync("密码错误", "主密码错误。");
+        return false;
+    }
+
+    private async Task SetupVaultAsync()
+    {
+        var pw = new PasswordBox { Header = "设置主密码", PlaceholderText = "至少 6 位" };
+        var pw2 = new PasswordBox { Header = "重复输入主密码" };
+        var info = new TextBlock { Text = "首次使用需设置主密码，并导出一份非明文随机密钥文件（.xll）。日后忘记密码或连续输错 5 次锁定时，需要导入该密钥文件才能再次查看。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8, FontSize = 12 };
+        var panel = new StackPanel { Spacing = 8, MinWidth = 380 };
+        panel.Children.Add(info); panel.Children.Add(pw); panel.Children.Add(pw2);
+        while (true)
+        {
+            var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "创建密码管理器", Content = panel, PrimaryButtonText = "创建并导出密钥", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if ((pw.Password ?? "").Length < 6) { await ShowMessageAsync("密码太短", "主密码至少需要 6 个字符。"); continue; }
+            if (pw.Password != pw2.Password) { await ShowMessageAsync("两次不一致", "两次输入的主密码不一致。"); continue; }
+            try { PasswordVault.Setup(pw.Password); } catch (Exception ex) { await ShowMessageAsync("创建失败", ex.Message); return; }
+            break;
+        }
+        await ExportKeyAsync();
+        await ShowMessageAsync("密码管理器已创建", "主密码已设置，密钥文件已导出。请妥善保管 .xll 文件。现在浏览登录页面时会自动填充并提示保存密码。");
+    }
+
+    private async Task ShowPasswordManagerAsync()
+    {
+        if (!PasswordVault.HasVault) { await SetupVaultAsync(); return; }
+        if (!await EnsureVaultUnlockedAsync()) return;
+
+        var panel = new StackPanel { Spacing = 10, MinWidth = 480 };
+        var listPanel = new StackPanel { Spacing = 6 };
+        var searchBox = new TextBox { PlaceholderText = "搜索网站或账号…" };
+        void Refresh()
+        {
+            listPanel.Children.Clear();
+            IEnumerable<VaultEntry> entries = PasswordVault.GetEntries();
+            string q = searchBox.Text ?? "";
+            if (!string.IsNullOrWhiteSpace(q))
+                entries = entries.Where(e => (e.Site ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) || (e.Username ?? "").Contains(q, StringComparison.OrdinalIgnoreCase));
+            var shown = entries.OrderBy(e => e.Site).ToList();
+            if (shown.Count == 0) listPanel.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(q) ? "暂无已保存的密码。" : "没有匹配的条目。", Opacity = 0.7 });
+            foreach (var en in shown)
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                row.Children.Add(new TextBlock { Text = en.Site + "  ·  " + en.Username, VerticalAlignment = VerticalAlignment.Center, Width = 260, TextTrimming = TextTrimming.CharacterEllipsis });
+                var pwd = new TextBlock { Text = "••••••", VerticalAlignment = VerticalAlignment.Center, Width = 90 };
+                var show = new Button { Content = "显示" };
+                show.Click += async (_, _) => { if (await VerifyVaultAccessAsync()) pwd.Text = en.Password; };
+                var copy = new Button { Content = "复制" };
+                copy.Click += async (_, _) => { if (await VerifyVaultAccessAsync()) { var dp = new Windows.ApplicationModel.DataTransfer.DataPackage(); dp.SetText(en.Password); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp); Status.Text = "密码已复制到剪贴板。"; } };
+                var del = new Button { Content = "删除" };
+                del.Click += (_, _) => { PasswordVault.Delete(en.Id); Refresh(); Status.Text = "已删除密码条目。"; };
+                row.Children.Add(show); row.Children.Add(pwd); row.Children.Add(copy); row.Children.Add(del);
+                listPanel.Children.Add(row);
+            }
+        }
+        Refresh();
+
+        var addSite = new TextBox { Header = "网站（域名，如 example.com）", PlaceholderText = "example.com" };
+        var addUser = new TextBox { Header = "账号" };
+        var addPass = new PasswordBox { Header = "密码" };
+        var genBtn = new Button { Content = "生成强密码", VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(8, 0, 0, 4) };
+        genBtn.Click += (_, _) =>
+        {
+            const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*?-_=+";
+            var sb = new System.Text.StringBuilder(16);
+            for (int i = 0; i < 16; i++) sb.Append(chars[Random.Shared.Next(chars.Length)]);
+            addPass.Password = sb.ToString();
+            try
+            {
+                var dp = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                dp.SetText(addPass.Password);
+                Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp);
+            }
+            catch { }
+            Status.Text = "已生成 16 位强密码并填入，同时复制到剪贴板。";
+        };
+        var passGrid = new Grid();
+        passGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        passGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(addPass, 0); Grid.SetColumn(genBtn, 1);
+        passGrid.Children.Add(addPass); passGrid.Children.Add(genBtn);
+
+        var addBtn = new Button { Content = "添加 / 更新密码" };
+        addBtn.Click += async (_, _) =>
+        {
+            var site = (addSite.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(site) || string.IsNullOrEmpty(addPass.Password)) { await ShowMessageAsync("无法保存", "请填写网站和密码。"); return; }
+            PasswordVault.AddOrUpdate(new VaultEntry { Site = site, Username = (addUser.Text ?? "").Trim(), Password = addPass.Password });
+            addSite.Text = ""; addUser.Text = ""; addPass.Password = ""; Refresh(); Status.Text = "密码已保存。";
+        };
+        var exportKey = new Button { Content = "导出密钥文件（.xll）" };
+        exportKey.Click += async (_, _) => await ExportKeyAsync();
+        var importKey = new Button { Content = "导入密钥文件（.xll）" };
+        importKey.Click += async (_, _) => { await ImportKeyAsync(); Refresh(); };
+        var importCsv = new Button { Content = "从 CSV 导入（Edge / Chrome：name,url,username,password）" };
+        importCsv.Click += async (_, _) => { string msg = await ImportPasswordCsvAsync(); Refresh(); await ShowMessageAsync("CSV 导入", msg); };
+        var lockNow = new Button { Content = "立即锁定" };
+        lockNow.Click += (_, _) => { PasswordVault.Lock(); Status.Text = "密码管理器已锁定。"; };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actions.Children.Add(exportKey); actions.Children.Add(importKey); actions.Children.Add(lockNow);
+
+        searchBox.TextChanged += (_, _) => Refresh();
+
+        panel.Children.Add(new TextBlock { Text = "已保存的密码", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        panel.Children.Add(searchBox);
+        panel.Children.Add(new ScrollViewer { Content = listPanel, MaxHeight = 220 });
+        panel.Children.Add(new TextBlock { Text = "添加新密码", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(addSite); panel.Children.Add(addUser); panel.Children.Add(passGrid); panel.Children.Add(addBtn);
+        panel.Children.Add(new TextBlock { Text = "导入 / 导出 / 锁定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+        panel.Children.Add(actions); panel.Children.Add(importCsv);
+        await new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "密码管理器", Content = new ScrollViewer { Content = panel, MaxHeight = 640 }, CloseButtonText = "关闭" }.ShowAsync();
+    }
+
+    public async Task ShowMessageAsync(string title, string message)
+    {
+        try { await new ContentDialog { XamlRoot = PageArea.XamlRoot ?? Tabs.XamlRoot, Title = title, Content = message, CloseButtonText = "确定" }.ShowAsync(); }
+        catch { }
+    }
+}

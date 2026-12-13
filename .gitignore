@@ -1,0 +1,9 @@
+# Visual Studio user state and build output
+.vs/
+**/bin/
+**/obj/
+**/AppPackages/
+**/BundleArtifacts/
+*.user
+*.suo
+*.log
