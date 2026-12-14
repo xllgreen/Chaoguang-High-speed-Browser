@@ -10,6 +10,8 @@ public sealed class VaultEntry
     public string Site { get; set; }
     public string Username { get; set; }
     public string Password { get; set; }
+    /// <summary>TOTP（RFC 6238）共享密钥，Base32 编码；空表示未启用两步验证。</summary>
+    public string TotpSecret { get; set; } = "";
 }
 
 public enum UnlockOutcome { Success, WrongPassword, Locked, NoVault }
@@ -139,7 +141,7 @@ internal static class PasswordVault
             var data = LoadEntries();
             var existing = data.Entries.FirstOrDefault(e => string.Equals(e.Site, entry.Site, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(e.Username, entry.Username, StringComparison.OrdinalIgnoreCase));
-            if (existing != null) { existing.Password = entry.Password; }
+            if (existing != null) { existing.Password = entry.Password; existing.TotpSecret = entry.TotpSecret ?? ""; }
             else { if (string.IsNullOrWhiteSpace(entry.Id)) entry.Id = Guid.NewGuid().ToString("N"); data.Entries.Add(entry); }
             SaveEntries(data);
         }

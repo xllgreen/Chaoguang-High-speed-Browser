@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultItems>false</EnableDefaultItems>
@@ -12,5 +12,7 @@
     <Compile Include="..\..\DesktopPrivacy.cs" Link="DesktopPrivacy.cs" />
     <Compile Include="..\..\DesktopProtection.cs" Link="DesktopProtection.cs" />
     <Compile Include="..\..\DesktopServices.cs" Link="DesktopServices.cs" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.1264.42" />
   </ItemGroup>
 </Project>

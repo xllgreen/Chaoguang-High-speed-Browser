@@ -2,10 +2,55 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Web.WebView2.Core;
+using System.Text.Json;
 using Windows.Storage;
 using Windows.System;
 
 namespace Edge18.Desktop;
+
+// ===================== 工作区 / 项目会话：按项目保存标签组 + 容器组合，一键切换 =====================
+internal sealed class WorkspaceTab
+{
+    public string Url { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string ContainerId { get; set; } = "";
+    public bool Pinned { get; set; }
+}
+
+internal sealed class Workspace
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "";
+    public DateTime SavedUtc { get; set; } = DateTime.UtcNow;
+    public List<WorkspaceTab> Tabs { get; set; } = new();
+}
+
+internal static class WorkspaceStore
+{
+    private static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChaoguangHighSpeedBrowser");
+    private static string FilePath => Path.Combine(Dir, "workspaces.json");
+
+    public static List<Workspace> Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+            {
+                var list = JsonSerializer.Deserialize<List<Workspace>>(File.ReadAllText(FilePath));
+                if (list != null) return list;
+            }
+        }
+        catch (Exception ex) { AppLog.Write("WORKSPACE", "读取失败：" + ex.Message); }
+        return new List<Workspace>();
+    }
+
+    public static void Save(List<Workspace> list)
+    {
+        try { Directory.CreateDirectory(Dir); File.WriteAllText(FilePath, JsonSerializer.Serialize(list)); }
+        catch (Exception ex) { AppLog.Write("WORKSPACE", "保存失败：" + ex.Message); }
+    }
+}
 
 // 隐私窗口外观标识 + 非模态下载气泡 + 下载完成通知。
 public sealed partial class MainWindow
@@ -85,6 +130,24 @@ public sealed partial class MainWindow
     }
 
     // 非模态下载气泡：锚定工具栏下载图标的轻量 Flyout，点击外部自动关闭，不阻挡浏览。
+    private void OpenFullDownloadPage()
+    {
+        try
+        {
+            PageArea.Children.Clear();
+            PageArea.Children.Add(new DesktopDownloadPage());
+            var back = new Button { Content = "← 返回浏览", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(12, 8, 0, 0) };
+            back.Click += (_, _) => ShowActiveTab();
+            // 把返回按钮放在下载页顶部：下载页自身是 Page，无法直接 Children.Add；改为把下载页包一层 StackPanel。
+            var wrapper = new StackPanel { Spacing = 4 };
+            wrapper.Children.Add(back);
+            wrapper.Children.Add(new DesktopDownloadPage());
+            PageArea.Children.Clear();
+            PageArea.Children.Add(wrapper);
+        }
+        catch (Exception ex) { Status.Text = "打开下载页失败：" + ex.Message; }
+    }
+
     private void ShowDownloadBubble(FrameworkElement anchor)
     {
         try
@@ -99,6 +162,9 @@ public sealed partial class MainWindow
                 Margin = new Thickness(6, 2, 0, 0)
             });
             host.Children.Add(page);
+            var openFull = new Button { Content = "打开完整下载页 →", HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 6, 0, 0) };
+            openFull.Click += (_, _) => { try { downloadFlyout?.Hide(); } catch { } OpenFullDownloadPage(); };
+            host.Children.Add(openFull);
             if (downloadFlyout == null)
             {
                 downloadFlyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
@@ -178,5 +244,207 @@ public sealed partial class MainWindow
             }
             catch { }
         });
+    }
+
+    // ===================== 工作区 / 项目会话 =====================
+
+    private List<WorkspaceTab> CollectWorkspaceTabs()
+    {
+        var result = new List<WorkspaceTab>();
+        foreach (var t in browserTabs.ToList())
+        {
+            string url = t.View?.CoreWebView2?.Source ?? t.Url;
+            if (string.IsNullOrWhiteSpace(url) || url == "about:blank") continue;
+            result.Add(new WorkspaceTab
+            {
+                Url = url,
+                Title = string.IsNullOrWhiteSpace(t.Title) ? url : t.Title,
+                ContainerId = t.ContainerId ?? "",
+                Pinned = t.Pinned
+            });
+        }
+        return result;
+    }
+
+    private async Task SaveCurrentAsWorkspaceAsync()
+    {
+        var tabs = CollectWorkspaceTabs();
+        if (tabs.Count == 0) { await ShowMessageAsync("保存工作区", "当前没有可保存的标签页。"); return; }
+
+        var nameBox = new TextBox { PlaceholderText = "例如：项目A、调研、客户X" };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "把当前窗口的标签顺序、固定状态与所属容器保存为项目工作区，之后可在命令面板（Ctrl+K）或工作区管理中一键切换。多窗口 / 分屏布局不在此版本保存。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.75
+        });
+        panel.Children.Add(nameBox);
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = PageArea.XamlRoot,
+            Title = "保存当前会话为工作区",
+            Content = panel,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
+
+        string name = (nameBox.Text ?? "").Trim();
+        if (name.Length == 0) name = "工作区 " + (WorkspaceStore.Load().Count + 1);
+        var all = WorkspaceStore.Load();
+        all.Add(new Workspace { Name = name, Tabs = tabs, SavedUtc = DateTime.UtcNow });
+        WorkspaceStore.Save(all);
+        Status.Text = "已保存工作区 “" + name + "”（" + tabs.Count + " 个标签）。";
+    }
+
+    private async Task ShowWorkspacesAsync()
+    {
+        var panel = new StackPanel { Spacing = 8 };
+        ContentDialog dlg = null;
+
+        void Rebuild()
+        {
+            panel.Children.Clear();
+            var all = WorkspaceStore.Load();
+
+            var saveNew = new Button { Content = "把当前会话另存为新工作区" };
+            saveNew.Click += (_, _) => _ = SaveCurrentAsWorkspaceAsync();
+            panel.Children.Add(saveNew);
+
+            if (all.Count == 0)
+            {
+                panel.Children.Add(new TextBlock { Text = "还没有工作区。打开一组项目标签（可含不同容器）后，点上方按钮保存。", Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
+                return;
+            }
+
+            foreach (var ws in all.OrderByDescending(w => w.SavedUtc).ToList())
+            {
+                var cap = ws;
+                var title = new TextBlock { Text = cap.Name, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+                var meta = new TextBlock { Text = cap.Tabs.Count + " 个标签 · " + cap.SavedUtc.ToLocalTime().ToString("MM-dd HH:mm"), Opacity = 0.65, FontSize = 12 };
+
+                var sw = new Button { Content = "切换" };
+                sw.Click += async (_, _) =>
+                {
+                    try { dlg?.Hide(); } catch { }
+                    await SwitchWorkspaceAsync(cap);
+                };
+                var upd = new Button { Content = "用当前会话更新" };
+                upd.Click += (_, _) =>
+                {
+                    var cur = CollectWorkspaceTabs();
+                    var list = WorkspaceStore.Load();
+                    var f = list.FirstOrDefault(x => x.Id == cap.Id);
+                    if (f != null)
+                    {
+                        f.Tabs = cur;
+                        f.SavedUtc = DateTime.UtcNow;
+                        WorkspaceStore.Save(list);
+                        Status.Text = "已更新工作区 “" + f.Name + "”。";
+                    }
+                    Rebuild();
+                };
+                var del = new Button { Content = "删除" };
+                del.Click += (_, _) =>
+                {
+                    var list = WorkspaceStore.Load();
+                    list.RemoveAll(x => x.Id == cap.Id);
+                    WorkspaceStore.Save(list);
+                    Rebuild();
+                };
+
+                var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                btnRow.Children.Add(sw);
+                btnRow.Children.Add(upd);
+                btnRow.Children.Add(del);
+
+                var card = new StackPanel { Spacing = 3, Margin = new Thickness(0, 0, 0, 12) };
+                card.Children.Add(title);
+                card.Children.Add(meta);
+                card.Children.Add(btnRow);
+                panel.Children.Add(card);
+            }
+        }
+
+        Rebuild();
+
+        dlg = new ContentDialog
+        {
+            XamlRoot = PageArea.XamlRoot,
+            Title = "工作区 / 项目会话",
+            Content = new ScrollViewer { Content = panel, MaxHeight = 480, Width = 470 },
+            CloseButtonText = "关闭"
+        };
+        await dlg.ShowAsync();
+    }
+
+    private async Task SwitchWorkspaceAsync(Workspace ws)
+    {
+        if (ws == null) return;
+        try
+        {
+            var containers = ContainerStore.Load();
+
+            // 阶段一：当前标签仍在时预解析所有容器环境（含异步等待），避免清空后出现无标签空窗期。
+            var plan = new List<(WorkspaceTab Wt, string Cid, CoreWebView2Environment Env)>();
+            foreach (var wt in ws.Tabs)
+            {
+                if (wt == null || string.IsNullOrWhiteSpace(wt.Url)) continue;
+                string cid = wt.ContainerId ?? "";
+                CoreWebView2Environment env = null;
+                if (!string.IsNullOrEmpty(cid))
+                {
+                    var c = containers.FirstOrDefault(x => x.Id == cid);
+                    if (c != null)
+                    {
+                        try { env = await GetContainerEnvAsync(c); }
+                        catch (Exception ex)
+                        {
+                            AppLog.Write("WORKSPACE", "容器环境恢复失败，退化为普通标签：" + ex.Message);
+                            env = null;
+                            cid = "";
+                        }
+                    }
+                    else
+                    {
+                        cid = ""; // 容器已被删除，退化为普通标签
+                    }
+                }
+                plan.Add((wt, cid, env));
+            }
+
+            // 阶段二：同步关闭当前全部标签（工作区已保存，可随时切回）。
+            foreach (var t in browserTabs.ToList())
+            {
+                try { t.View?.Close(); } catch { }
+                try { Tabs.TabItems.Remove(t.Item); } catch { }
+                browserTabs.Remove(t);
+            }
+
+            // 阶段三：按保存顺序同步重建（env 已就绪，循环内不再 await）。
+            int opened = 0;
+            foreach (var (wt, cid, env) in plan)
+            {
+                var tab = CreateTab(wt.Url, false, string.IsNullOrEmpty(cid) ? null : cid, env);
+                tab.Title = string.IsNullOrWhiteSpace(wt.Title) ? wt.Url : wt.Title;
+                try { tab.Item.Header = tab.Title; } catch { }
+                tab.Pinned = wt.Pinned;
+                try { tab.Item.IsClosable = !wt.Pinned; } catch { }
+                opened++;
+            }
+
+            if (Tabs.TabItems.Count == 0) CreateTab(NewTabUrl);
+            if (Tabs.TabItems.Count > 0) Tabs.SelectedIndex = 0;
+            SaveSession();
+            Status.Text = "已切换到工作区 “" + ws.Name + "”（" + opened + " 个标签）。";
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("WORKSPACE", "切换工作区失败：" + ex);
+            await ShowMessageAsync("切换工作区失败", ex.Message);
+        }
     }
 }

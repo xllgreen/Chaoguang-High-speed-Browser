@@ -12,18 +12,22 @@
                         <ProgressBar Height="6" Minimum="0" Maximum="100"
                                      Value="{Binding ProgressValue}"
                                      IsIndeterminate="{Binding IsProgressIndeterminate}"
-                                     Visibility="{Binding ProgressVisible}"/>
+                                     Visibility="{Binding BarVisible}"
+                                     Foreground="{Binding AccentBrush}"/>
                         <StackPanel Orientation="Horizontal" Spacing="12">
                             <TextBlock Text="{Binding Status}"/>
-                            <TextBlock Text="{Binding DisplayProgress}"/>
+                            <TextBlock Text="{Binding DisplayProgress}" Foreground="{Binding AccentBrush}"/>
                             <TextBlock Text="{Binding DisplaySpeed}"/>
                         </StackPanel>
                         <TextBlock Text="{Binding ResultPath}" TextWrapping="Wrap" FontSize="12" Opacity="0.75"/>
                         <StackPanel Orientation="Horizontal" Spacing="6">
-                            <Button Content="暂停" Click="Pause_Click" Tag="{Binding}"/>
-                            <Button Content="恢复" Click="Resume_Click" Tag="{Binding}"/>
-                            <Button Content="取消" Click="Cancel_Click" Tag="{Binding}"/>
+                            <Button Content="暂停" Click="Pause_Click" Tag="{Binding}" Visibility="{Binding ProgressVisible}"/>
+                            <Button Content="恢复" Click="Resume_Click" Tag="{Binding}" Visibility="{Binding ProgressVisible}"/>
+                            <Button Content="取消" Click="Cancel_Click" Tag="{Binding}" Visibility="{Binding ProgressVisible}"/>
                             <Button Content="打开文件夹" Click="Folder_Click" Tag="{Binding}"/>
+                            <Button Click="Delete_Click" Tag="{Binding}" AutomationProperties.Name="删除下载记录" ToolTipService.ToolTip="删除记录（需确认）">
+                                <FontIcon Glyph="&#xE74D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" />
+                            </Button>
                         </StackPanel>
                     </StackPanel>
                 </DataTemplate>

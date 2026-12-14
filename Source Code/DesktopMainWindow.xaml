@@ -14,7 +14,7 @@
     </Grid.Resources>
     <Grid x:Name="AppTitleBar" Grid.Row="0" Height="40" Padding="14,0,150,0" Background="Transparent">
       <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE774;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+        <Image x:Name="TitleLogo" Width="18" Height="18" VerticalAlignment="Center" />
         <TextBlock Text="晁光浏览器" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
       </StackPanel>
     </Grid>
@@ -52,20 +52,36 @@
         </Button>
 
         <Border x:Name="AddressBorder" Grid.Column="4" Height="36" Margin="6,0" VerticalAlignment="Center" CornerRadius="8" Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" Tapped="AddressBorder_Tapped">
-          <Grid ColumnDefinitions="Auto,*">
+          <Grid ColumnDefinitions="Auto,*,Auto">
             <Button x:Name="SiteInfoButton" Click="SiteInfo_Click" Background="Transparent" BorderThickness="0" Padding="0" Width="30" Height="30" VerticalAlignment="Center" AutomationProperties.Name="站点信息" ToolTipService.ToolTip="站点信息">
               <FontIcon x:Name="SiteInfoIcon" Glyph="&#xE721;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </Button>
             <TextBox x:Name="Address" Grid.Column="1" PlaceholderText="输入网址或搜索词（Ctrl+L）" KeyDown="Address_KeyDown" Background="Transparent" BorderThickness="0" Padding="8,7,12,7" MinHeight="0" VerticalAlignment="Center" VerticalContentAlignment="Center" FontSize="13" />
+            <Button x:Name="ZoomChip" Grid.Column="2" Background="Transparent" BorderThickness="0" Padding="8,2" Margin="0,0,4,0" VerticalAlignment="Center" AutomationProperties.Name="网页缩放" ToolTipService.ToolTip="网页缩放">
+              <Button.Flyout>
+                <MenuFlyout>
+                  <MenuFlyoutItem Text="放大（+10%）" Click="ZoomIn_Click" />
+                  <MenuFlyoutItem Text="缩小（-10%）" Click="ZoomOut_Click" />
+                  <MenuFlyoutItem Text="重置为 100%" Click="ZoomReset_Click" />
+                </MenuFlyout>
+              </Button.Flyout>
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <FontIcon Glyph="&#xE8A3;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" />
+                <TextBlock x:Name="ZoomLabel" Text="100%" FontSize="12" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
           </Grid>
         </Border>
 
         <Button Grid.Column="5" Style="{StaticResource ToolbarIconButton}" Click="Go_Click" AutomationProperties.Name="前往" ToolTipService.ToolTip="前往 (Enter)">
           <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE8AD;" FontSize="15" />
         </Button>
-        <Button Grid.Column="6" Style="{StaticResource ToolbarIconButton}" Click="Extensions_Click" AutomationProperties.Name="扩展" ToolTipService.ToolTip="扩展与插件">
-          <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE7B8;" FontSize="15" />
-        </Button>
+        <StackPanel Grid.Column="6" Orientation="Horizontal" VerticalAlignment="Center">
+          <StackPanel x:Name="ExtensionPinnedBar" Orientation="Horizontal" Spacing="1" VerticalAlignment="Center" Visibility="Collapsed" />
+          <Button Style="{StaticResource ToolbarIconButton}" Click="Extensions_Click" AutomationProperties.Name="扩展" ToolTipService.ToolTip="扩展与插件">
+            <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE7B8;" FontSize="15" />
+          </Button>
+        </StackPanel>
         <Button Grid.Column="7" Style="{StaticResource ToolbarIconButton}" Click="SearchHistory_Click" AutomationProperties.Name="搜索记录" ToolTipService.ToolTip="搜索记录">
           <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE81C;" FontSize="15" />
         </Button>
@@ -83,22 +99,21 @@
         </Button>
       </Grid>
 
-      <StackPanel x:Name="ExtensionPinnedBar" Orientation="Horizontal" Spacing="4" Padding="10,0,10,4" Visibility="Collapsed" />
       <ScrollViewer x:Name="BookmarkBarScroller" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Padding="8,0,8,0">
         <StackPanel x:Name="BookmarkBar" Orientation="Horizontal" Spacing="4" Padding="0,0,0,4" />
       </ScrollViewer>
-      <TextBlock x:Name="Status" Margin="14,0,14,6" FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
     </StackPanel>
 
     <Grid x:Name="PageArea" Grid.Row="3" />
 
     <Border x:Name="FindBar" Grid.Row="3" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,10,18,0" Visibility="Collapsed" Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="8" Width="400">
-      <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto">
-        <TextBox x:Name="FindInput" Grid.Column="0" PlaceholderText="在页面中查找…" KeyDown="FindInput_KeyDown" />
-        <TextBlock x:Name="FindCount" Grid.Column="1" VerticalAlignment="Center" Margin="8,0,4,0" FontSize="12" Opacity="0.7" Text="" />
-        <Button Grid.Column="2" Style="{StaticResource ToolbarIconButton}" Click="FindPrev_Click" AutomationProperties.Name="上一个匹配" ToolTipService.ToolTip="上一个 (Shift+Enter)"><FontIcon Glyph="&#xE70E;" FontSize="13" /></Button>
-        <Button Grid.Column="3" Style="{StaticResource ToolbarIconButton}" Click="FindNext_Click" AutomationProperties.Name="下一个匹配" ToolTipService.ToolTip="下一个 (Enter)"><FontIcon Glyph="&#xE70D;" FontSize="13" /></Button>
-        <Button Grid.Column="4" Style="{StaticResource ToolbarIconButton}" Click="FindClose_Click" AutomationProperties.Name="关闭查找条" ToolTipService.ToolTip="关闭 (Esc)"><FontIcon Glyph="&#xE711;" FontSize="13" /></Button>
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto">
+        <FontIcon Grid.Column="0" Glyph="&#xE721;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Margin="2,0,6,0" VerticalAlignment="Center" Opacity="0.7" />
+        <TextBox x:Name="FindInput" Grid.Column="1" PlaceholderText="在页面中查找…" KeyDown="FindInput_KeyDown" />
+        <TextBlock x:Name="FindCount" Grid.Column="2" VerticalAlignment="Center" Margin="8,0,4,0" FontSize="12" Opacity="0.7" Text="" />
+        <Button Grid.Column="3" Style="{StaticResource ToolbarIconButton}" Click="FindPrev_Click" AutomationProperties.Name="上一个匹配" ToolTipService.ToolTip="上一个 (Shift+Enter)"><FontIcon Glyph="&#xE70E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
+        <Button Grid.Column="4" Style="{StaticResource ToolbarIconButton}" Click="FindNext_Click" AutomationProperties.Name="下一个匹配" ToolTipService.ToolTip="下一个 (Enter)"><FontIcon Glyph="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
+        <Button Grid.Column="5" Style="{StaticResource ToolbarIconButton}" Click="FindClose_Click" AutomationProperties.Name="关闭查找条" ToolTipService.ToolTip="关闭 (Esc)"><FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
       </Grid>
     </Border>
 

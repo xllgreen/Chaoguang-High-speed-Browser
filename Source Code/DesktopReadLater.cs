@@ -13,6 +13,7 @@ internal sealed class ReadLaterItem
     public string Url { get; set; } = "";
     public string Excerpt { get; set; } = "";
     public string Content { get; set; } = "";
+    public string Notes { get; set; } = "";
     public DateTime SavedAt { get; set; }
 }
 
@@ -148,14 +149,15 @@ public sealed partial class MainWindow
         var readerTitle = new TextBlock { FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, FontSize = 16 };
         var readerMeta = new TextBlock { Opacity = 0.6, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var readerBody = new TextBlock { TextWrapping = TextWrapping.Wrap, LineHeight = 22 };
-        var readerScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 430, Content = new StackPanel { Spacing = 8, Children = { readerTitle, readerMeta, readerBody } } };
+        var notesBox = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 90, PlaceholderText = "笔记 / 标注（会随条目保存，参与全文搜索）", FontSize = 13 };
+        var readerScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 430, Content = new StackPanel { Spacing = 8, Children = { readerTitle, readerMeta, readerBody, new TextBlock { Text = "笔记", Opacity = 0.7, FontSize = 12 }, notesBox } } };
 
         void Render()
         {
             string q = (search.Text ?? "").Trim();
             IEnumerable<ReadLaterItem> view = all;
             if (q.Length > 0)
-                view = all.Where(x => (x.Title + "\n" + x.Content + "\n" + x.Url).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                view = all.Where(x => (x.Title + "\n" + x.Content + "\n" + x.Url + "\n" + (x.Notes ?? "")).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
             list.Items.Clear();
             foreach (var it in view.Take(300)) list.Items.Add(MakeReadLaterRow(it));
             if (list.Items.Count == 0)
@@ -171,13 +173,26 @@ public sealed partial class MainWindow
             readerTitle.Text = it.Title;
             readerMeta.Text = it.SavedAt.ToString("yyyy-MM-dd HH:mm") + " · " + it.Url;
             readerBody.Text = it.Content;
+            notesBox.Text = it.Notes ?? "";
         };
-        search.TextChanged += (_, _) => Render();
-
         var saveBtn = new Button { Content = "保存当前页" };
         var openBtn = new Button { Content = "打开链接" };
         var delBtn = new Button { Content = "删除" };
-        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { saveBtn, openBtn, delBtn } };
+        var saveNotesBtn = new Button { Content = "保存笔记" };
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { saveBtn, openBtn, delBtn, saveNotesBtn } };
+
+        search.TextChanged += (_, _) => Render();
+
+        saveNotesBtn.Click += (_, _) =>
+        {
+            var it = Selected();
+            if (it == null) return;
+            it.Notes = notesBox.Text ?? "";
+            ReadLaterStore.Upsert(it);
+            all = ReadLaterStore.Load();
+            Render();
+            Status.Text = "已保存笔记：" + it.Title;
+        };
 
         saveBtn.Click += async (_, _) =>
         {
@@ -196,7 +211,7 @@ public sealed partial class MainWindow
             ReadLaterStore.Remove(it.Id);
             all.RemoveAll(x => x.Id == it.Id);
             Render();
-            readerTitle.Text = ""; readerMeta.Text = ""; readerBody.Text = "";
+            readerTitle.Text = ""; readerMeta.Text = ""; readerBody.Text = ""; notesBox.Text = "";
         };
 
         var left = new StackPanel { Spacing = 4, Width = 350, Children = { search, list, btnRow } };

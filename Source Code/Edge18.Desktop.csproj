@@ -12,6 +12,7 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>favicon-set\favicon.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <ApplicationDefinition Include="DesktopApp.xaml" />
@@ -23,13 +24,16 @@
     <Compile Include="DesktopAiAssistant.cs" />
     <Compile Include="DesktopParallelDownloader.cs" />
     <Compile Include="DesktopReadLater.cs" />
-    <Compile Include="DesktopGestures.cs" />
+    <Compile Include="DesktopReadLaterExtras.cs" />
+    <Compile Include="DesktopUserscripts.cs" />
     <Compile Include="DesktopScreenshotOcr.cs" />
     <Compile Include="DesktopSyncLan.cs" />
     <Compile Include="DesktopContainers.cs" />
     <Compile Include="DesktopDownloadManager.cs" />
     <Compile Include="DesktopServices.cs" />
     <Compile Include="DesktopPrivacy.cs" />
+    <Compile Include="DesktopSecretProtector.cs" />
+    <Compile Include="DesktopTotpAudit.cs" />
     <Compile Include="DesktopProtection.cs" />
     <Compile Include="DesktopPasswordManager.cs" />
     <Compile Include="DesktopDownloadPage.xaml.cs" />
@@ -38,6 +42,17 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.250907003" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="favicon-set\favicon.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="favicon-set\favicon-16x16.png;favicon-set\favicon-32x32.png;favicon-set\favicon-48x48.png;favicon-set\favicon-64x64.png;favicon-set\favicon-128x128.png;favicon-set\favicon-256x256.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <!--

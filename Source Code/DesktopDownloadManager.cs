@@ -20,10 +20,10 @@ public sealed class DesktopDownloadItem : INotifyPropertyChanged
     public string FileName { get; set; }
     public string Uri { get; set; }
     public string ResultPath { get; set; }
-    public ulong BytesReceived { get => received; set { received = value; Changed(nameof(BytesReceived)); Changed(nameof(DisplayProgress)); Changed(nameof(ProgressValue)); Changed(nameof(IsProgressIndeterminate)); } }
-    public ulong TotalBytes { get => total; set { total = value; Changed(nameof(TotalBytes)); Changed(nameof(DisplayProgress)); Changed(nameof(ProgressValue)); Changed(nameof(IsProgressIndeterminate)); } }
+    public ulong BytesReceived { get => received; set { received = value; Changed(nameof(BytesReceived)); Changed(nameof(DisplayProgress)); Changed(nameof(ProgressValue)); Changed(nameof(IsProgressIndeterminate)); Changed(nameof(IsCompleted)); Changed(nameof(AccentBrush)); } }
+    public ulong TotalBytes { get => total; set { total = value; Changed(nameof(TotalBytes)); Changed(nameof(DisplayProgress)); Changed(nameof(ProgressValue)); Changed(nameof(IsProgressIndeterminate)); Changed(nameof(IsCompleted)); Changed(nameof(AccentBrush)); } }
     public double SpeedBytesPerSecond { get => speed; set { speed = value; Changed(nameof(DisplaySpeed)); } }
-    public string Status { get => status; set { status = value; Changed(nameof(Status)); Changed(nameof(ProgressVisible)); Changed(nameof(IsProgressIndeterminate)); } }
+    public string Status { get => status; set { status = value; Changed(nameof(Status)); Changed(nameof(ProgressVisible)); Changed(nameof(IsProgressIndeterminate)); Changed(nameof(IsCompleted)); Changed(nameof(BarVisible)); Changed(nameof(AccentBrush)); } }
     private bool canPause, isPaused;
     public bool CanPause { get => canPause; set { canPause = value; Changed(nameof(CanPause)); } }
     public bool IsPaused { get => isPaused; set { isPaused = value; Changed(nameof(IsPaused)); } }
@@ -36,6 +36,14 @@ public sealed class DesktopDownloadItem : INotifyPropertyChanged
     public bool IsProgressIndeterminate => TotalBytes <= 0 && Status == "进行中";
     [System.Text.Json.Serialization.JsonIgnore]
     public Visibility ProgressVisible => (Status == "进行中" || Status == "暂停中") ? Visibility.Visible : Visibility.Collapsed;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsCompleted => Status == "已完成" || (TotalBytes > 0 && BytesReceived >= TotalBytes);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Visibility BarVisible => (Status == "进行中" || Status == "暂停中" || Status == "已完成") ? Visibility.Visible : Visibility.Collapsed;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Microsoft.UI.Xaml.Media.Brush AccentBrush => IsCompleted
+        ? new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Green)
+        : new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 47, 123, 255));
 
     private void Changed(string property) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
 }
@@ -182,7 +190,7 @@ internal static class DownloadManager
             if (terminal && !transfer.FinishedNotified)
             {
                 transfer.FinishedNotified = true;
-                bool notify = op.State == CoreWebView2DownloadState.Completed || op.State == CoreWebView2DownloadState.Interrupted;
+                bool notify = op.State == CoreWebView2DownloadState.Completed || (op.State == CoreWebView2DownloadState.Interrupted && !transfer.Cancelled);
                 op.BytesReceivedChanged -= transfer.ProgressHandler; op.StateChanged -= transfer.StateHandler; transfers.Remove(item);
                 if (!transfers.Values.Any(other => other.Owner == transfer.Owner) && deferredClosures.Remove(transfer.Owner, out var close)) close();
                 if (notify) { try { DownloadFinished?.Invoke(item); } catch { } }
@@ -194,4 +202,24 @@ internal static class DownloadManager
     public static void Pause(DesktopDownloadItem item) { if (ParallelDownloader.TryPause(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { t.Paused = true; t.Operation.Pause(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("暂停失败", ex.Message); } } }
     public static void Resume(DesktopDownloadItem item) { if (ParallelDownloader.TryResume(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { if (!t.Operation.CanResume) { item.Status = "当前任务不可恢复"; return; } t.Paused = false; t.Clock.Restart(); t.LastBytes = t.Operation.BytesReceived; t.Operation.Resume(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("恢复失败", ex.Message); } } }
     public static void Cancel(DesktopDownloadItem item) { if (ParallelDownloader.TryCancel(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { t.Cancelled = true; t.Operation.Cancel(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("取消失败", ex.Message); } } }
+
+    // 删除下载记录：进行中的任务先取消（原生下载 / 并行下载各走各的取消通道）；已落盘文件不会被删除。
+    public static void DeleteRecord(DesktopDownloadItem item)
+    {
+        if (item == null) return;
+        try
+        {
+            if (transfers.TryGetValue(item, out var t))
+            {
+                try { t.Cancelled = true; t.Operation.Cancel(); } catch { }
+            }
+            else
+            {
+                ParallelDownloader.TryCancel(item);
+            }
+        }
+        catch { }
+        Items.Remove(item);
+        _ = SaveAsync();
+    }
 }

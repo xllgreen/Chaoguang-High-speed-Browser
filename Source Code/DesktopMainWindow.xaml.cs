@@ -37,6 +37,8 @@ public sealed partial class MainWindow : Window
     private bool addressEditing;
     private int zoomPercent = 100;
     private AppPreferences preferences = new();
+    // 状态条已按需求从界面移除；保留离屏 TextBlock 垫片，让既有 Status.Text/Visibility 赋值无需逐一改动。
+    private TextBlock Status = new TextBlock();
     private string SearchUrl => preferences.SearchUrl;
     private ExtensionRecord NewTabOverrideRecord => preferences.NewTabMode == "extension"
         ? preferences.ExtensionRecords?.FirstOrDefault(record => record.Id == preferences.NewTabOverrideId && record.Enabled && !string.IsNullOrWhiteSpace(record.NewTabPage))
@@ -68,6 +70,7 @@ public sealed partial class MainWindow : Window
         public bool ShowBookmarks { get; set; } = false;
         public int FontSize { get; set; } = 1;
         public bool AdBlockEnabled { get; set; } = true;
+        public List<string> AdBlockExceptions { get; set; } = new();
         public string CookiePolicy { get; set; } = "none";
         public bool ErrorReportUpload { get; set; } = true;
         public bool HelloForVault { get; set; } = true;
@@ -111,7 +114,8 @@ public sealed partial class MainWindow : Window
     {
         ("newTab", "新建标签页"), ("closeTab", "关闭标签页"), ("reopenTab", "恢复关闭的标签"),
         ("focusAddress", "聚焦地址栏"), ("bookmark", "收藏当前页"), ("history", "历史记录"),
-        ("find", "网页查找"), ("downloads", "下载中心"), ("nextTab", "下一个标签"), ("prevTab", "上一个标签")
+        ("find", "网页查找"), ("downloads", "下载中心"), ("nextTab", "下一个标签"), ("prevTab", "上一个标签"),
+        ("commandPalette", "命令面板")
     };
     private sealed class BrowserTab
     {
@@ -136,6 +140,7 @@ public sealed partial class MainWindow : Window
     {
         privateMode = isPrivate;
         InitializeComponent();
+        try { TitleLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-32x32.png"))); } catch { }
         Title = isPrivate ? "晁光高速浏览器 Chaoguang High-speed Browser（隐私窗口）" : "晁光高速浏览器 Chaoguang High-speed Browser";
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
@@ -169,7 +174,7 @@ public sealed partial class MainWindow : Window
                 SaveSession();
                 CrashGuard.EndSessionClean();
             }
-            foreach (var tab in browserTabs) tab.View?.Close();
+            foreach (var tab in browserTabs.ToList()) tab.View?.Close();
             if (privateMode) { try { Directory.Delete(WebViewProfilePath, true); } catch { } }
         };
         var hibernationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Math.Clamp(HibernationIdle.TotalSeconds / 2, 2, 60)) };
@@ -194,6 +199,7 @@ public sealed partial class MainWindow : Window
         {
             Directory.CreateDirectory(WebViewProfilePath);
             Directory.CreateDirectory(appDataPath);
+            if (!privateMode) ContainerStore.PurgeTemporaryOnStartup();
             LoadPreferences(); // 提前加载，以便把 HTTPS/DoH/深色等启动参数传给 WebView2
             var options = new CoreWebView2EnvironmentOptions { AreBrowserExtensionsEnabled = !privateMode };
             try { var args = BuildBrowserArguments(); if (!string.IsNullOrWhiteSpace(args)) options.AdditionalBrowserArguments = args; } catch (Exception ex) { AppLog.Write("STARTUP", "启动参数构建失败：" + ex.Message); }
@@ -496,7 +502,18 @@ public sealed partial class MainWindow : Window
             }
         };
         logoBorder.Child = new TextBlock { Text = "晁", FontSize = 40, FontWeight = Microsoft.UI.Text.FontWeights.Bold, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-        root.Children.Add(logoBorder);
+        FrameworkElement logoElement = logoBorder;
+        try
+        {
+            string logoPath = Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-128x128.png");
+            if (File.Exists(logoPath))
+            {
+                var logoBitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(logoPath, UriKind.Absolute));
+                logoElement = new Image { Source = logoBitmap, Width = 88, Height = 88, HorizontalAlignment = HorizontalAlignment.Center };
+            }
+        }
+        catch (Exception logoEx) { AppLog.Write("LOGO", "加载关于页 logo 失败：" + logoEx.Message); }
+        root.Children.Add(logoElement);
         root.Children.Add(new TextBlock { Text = "晁光高速浏览器", FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center });
         root.Children.Add(new TextBlock { Text = "Chaoguang High-speed Browser · 版本 v" + AppVersion, FontSize = 12, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center });
         root.Children.Add(new TextBlock { Text = "Copyright © Linwang", FontSize = 12, Opacity = 0.7, HorizontalAlignment = HorizontalAlignment.Center });
@@ -579,9 +596,15 @@ public sealed partial class MainWindow : Window
         try
         {
             if (File.Exists(PreferencesPath))
+            {
                 preferences = JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(PreferencesPath)) ?? new AppPreferences();
+                preferences.AiApiKey = SecretProtector.Unprotect(preferences.AiApiKey);
+            }
             else
+            {
                 preferences = MigrateLegacyPreferences();
+                preferences.AiApiKey = SecretProtector.Unprotect(preferences.AiApiKey);
+            }
         }
         catch (Exception ex)
         {
@@ -660,7 +683,8 @@ public sealed partial class MainWindow : Window
     {
         SetAppTheme(preferences.Theme);
         Tabs.Visibility = preferences.ShowTabs ? Visibility.Visible : Visibility.Collapsed;
-        Status.Visibility = preferences.ShowStatus ? Visibility.Visible : Visibility.Collapsed;
+        // 按需求不再在地址栏下方显示页面状态行；保留字段与旧偏好以兼容配置，但始终折叠、不占布局空间。
+        Status.Visibility = Visibility.Collapsed;
         UpdateBookmarkBarVisibility();
         DownloadManager.AskEachTime = preferences.AskDownloadLocation;
         DownloadManager.DefaultFolder = preferences.DownloadFolder;
@@ -699,6 +723,7 @@ public sealed partial class MainWindow : Window
         "downloads" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.J, Ctrl = true },
         "nextTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.Tab, Ctrl = true },
         "prevTab" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.Tab, Ctrl = true, Shift = true },
+        "commandPalette" => new ShortcutDefinition { Key = (int)Windows.System.VirtualKey.K, Ctrl = true },
         _ => new ShortcutDefinition()
     };
 
@@ -815,6 +840,7 @@ public sealed partial class MainWindow : Window
                     Tabs.SelectedIndex = (Tabs.SelectedIndex + step + Tabs.TabItems.Count) % Tabs.TabItems.Count;
                 }
                 break;
+            case "commandPalette": ShowCommandPalette(); break;
         }
     }
 
@@ -911,9 +937,13 @@ public sealed partial class MainWindow : Window
     private void History_Click(object sender, RoutedEventArgs e)
     {
         var menu = new MenuFlyout();
-        foreach (var item in history.Take(30)) { var entry = new MenuFlyoutItem { Text = item.Title + " · " + item.Visited.ToString("g") }; entry.Click += (_, _) => CreateTab(item.Url); menu.Items.Add(entry); }
-        if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "暂无历史记录", IsEnabled = false });
+        var recent = new MenuFlyoutItem { Text = "最近记录（打开侧边栏）" };
+        recent.Click += (_, _) => ShowHistorySidebar();
+        menu.Items.Add(recent);
         menu.Items.Add(new MenuFlyoutSeparator());
+        var openFull = new MenuFlyoutItem { Text = "完整历史记录（新标签页）" };
+        openFull.Click += (_, _) => OpenHistoryInNewTab();
+        menu.Items.Add(openFull);
         var clear = new MenuFlyoutItem { Text = "清除历史记录" };
         clear.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Status.Text = "历史记录已清除。"; };
         menu.Items.Add(clear);
@@ -978,33 +1008,37 @@ public sealed partial class MainWindow : Window
             item.Click += action;
             menu.Items.Add(item);
         }
+        Add("命令面板（Ctrl+K）", "", (_, _) => ShowCommandPalette());
         Add("新建标签页", "\uE710", (_, _) => CreateTab(NewTabUrl));
         Add("复制当前链接", "\uE8C8", (_, _) => { if (!string.IsNullOrWhiteSpace(Browser?.CoreWebView2?.Source)) { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(Browser.CoreWebView2.Source); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); Status.Text = "已复制当前链接。"; } });
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("下载", "\uE896", Downloads_Click);
         Add("历史记录", "\uE81C", History_Click);
-        Add("完整历史记录页", "\uE81C", (_, _) => ShowHistoryPage());
         Add("收藏夹", "\uE8A4", (_, _) => ShowBookmarks());
         Add("网页查找", "\uE721", (_, _) => OpenFindDialog());
         Add("标签页搜索", "\uE71E", (_, _) => ShowTabSearch());
         Add("静音 / 取消静音当前标签", "\uE74F", (_, _) => ToggleMuteCurrentTab());
         Add("画中画", "\uE714", PictureInPicture_Click);
+        Add("休眠全部后台标签", "\uE708", (_, _) => HibernateAllBackgroundTabs());
+        Add("唤醒全部已休眠标签", "\uE72C", (_, _) => WakeAllHibernatedTabs());
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("阅读模式", "\uE736", ReadingMode_Click);
+        Add("翻译选中文本 / 朗读", "", (_, _) => _ = TranslateSelectionAsync());
         Add("网页截图", "\uE871", Screenshot_Click);
         Add("打印预览", "\uE8A5", PrintPreview_Click);
-        Add("系统打印", "\uE749", SystemPrint_Click);
         Add("保存 PDF", "\uE74E", SavePdf_Click);
         Add("二维码", "\uE8FE", QrCode_Click);
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("放大", "\uE8A3", (_, _) => SetZoom(zoomPercent + 10));
         Add("缩小", "\uE71F", (_, _) => SetZoom(zoomPercent - 10));
         Add("重置缩放", "\uE71E", (_, _) => SetZoom(100));
-        Add("全屏", "\uE740", (_, _) => AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen));
+        Add("全屏", "\uE740", (_, _) => ToggleBrowserFullscreen());
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("导入 CRX 扩展…", "\uE8B5", (_, _) => _ = ImportCrxAsync());
         Add("管理已安装扩展…", "\uE7B8", (_, _) => _ = ShowExtensionsAsync());
         Add("打开隐私窗口", "\uE727", (_, _) => CreatePrivateWindow());
+        Add("隐私与站点数据", "", (_, _) => _ = ShowPrivacyDashboardAsync());
+        Add("站点权限管理…", "\uE72E", (_, _) => _ = ShowPermissionManagerAsync());
         Add("AI 侧边助手", "\uE99A", (_, _) => ShowAiSidebar());
         Add("多线程下载（新建任务）", "\uE896", ParallelDownload_Click);
         Add("稍后读 / 本地知识库", "\uE8F1", (_, _) => _ = ShowReadLaterAsync());
@@ -1012,7 +1046,16 @@ public sealed partial class MainWindow : Window
         Add("截图标注 / OCR", "\uE70F", (_, _) => _ = AnnotateScreenshotAsync());
         menu.Items.Add(BuildSyncMenu());
         menu.Items.Add(BuildContainerMenu());
-        Add("鼠标手势与超级拖拽", "\uE99A", (_, _) => _ = ShowGesturesHelpAsync());
+        var vaultAudit = new MenuFlyoutItem { Text = "验证器（TOTP）与安全审计…" };
+        vaultAudit.Click += (_, _) => _ = ShowTotpAuditAsync();
+        menu.Items.Add(vaultAudit);
+        var extras = new MenuFlyoutSubItem { Text = "更多工具", Icon = MenuIcon("\uE712") };
+        var snap = new MenuFlyoutItem { Text = "网页快照（HTML）" }; snap.Click += (_, _) => _ = SavePageSnapshotAsync();
+        var pdf = new MenuFlyoutItem { Text = "导出当前页 PDF" }; pdf.Click += (_, _) => _ = ExportCurrentPagePdfAsync();
+        var qa = new MenuFlyoutItem { Text = "本地知识库问答…" }; qa.Click += (_, _) => _ = ReadLaterAskAiAsync();
+        var us = new MenuFlyoutItem { Text = "用户脚本与网址改写…" }; us.Click += (_, _) => _ = ShowUserscriptsAsync();
+        extras.Items.Add(snap); extras.Items.Add(pdf); extras.Items.Add(qa); extras.Items.Add(us);
+        menu.Items.Add(extras);
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("关于我们", "\uE946", (_, _) => _ = ShowAboutAsync());
         if (browserTabs.Count > 1)
@@ -1031,6 +1074,7 @@ public sealed partial class MainWindow : Window
     private async void SetZoom(int percent)
     {
         zoomPercent = Math.Clamp(percent, 50, 200);
+        try { if (ZoomLabel != null) ZoomLabel.Text = zoomPercent + "%"; } catch { }
         if (Browser?.CoreWebView2 != null)
         {
             try
@@ -1052,6 +1096,11 @@ public sealed partial class MainWindow : Window
         }
         Status.Text = "网页缩放：" + zoomPercent + "%";
     }
+
+    // 地址栏缩放芯片的三个入口；具体缩放与按站点记忆逻辑都在 SetZoom 中。
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) => SetZoom(zoomPercent + 10);
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) => SetZoom(zoomPercent - 10);
+    private void ZoomReset_Click(object sender, RoutedEventArgs e) => SetZoom(100);
 
     private async void SaveSession()
     {
@@ -1124,8 +1173,8 @@ public sealed partial class MainWindow : Window
             var core = tab.View.CoreWebView2;
             if (!privateMode && !extensionBarSeeded) { extensionBarSeeded = true; await RefreshExtensionUiAsync(core); }
             core.SourceChanged += (_, _) => { tab.Url = core.Source; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item && !addressEditing) Address.Text = tab.Url; SaveSession(); };
-            core.DocumentTitleChanged += (_, _) => { Trace("title event tab=" + tab.Id.Substring(0, 6) + " title=" + core.DocumentTitle); tab.Title = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "加载中" : core.DocumentTitle; tab.Item.Header = tab.Title; SaveSession(); };
-            core.NavigationCompleted += (_, args) => { tab.LastActiveUtc = DateTime.UtcNow; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) { Address.Text = core.Source; Status.Text = args.IsSuccess ? string.Empty : "页面加载失败。"; } if (args.IsSuccess) AddHistory(core.DocumentTitle, core.Source); SaveSession(); };
+            core.DocumentTitleChanged += (_, _) => { Trace("title event tab=" + tab.Id.Substring(0, 6) + " title=" + core.DocumentTitle); tab.Title = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "加载中" : core.DocumentTitle; tab.Item.Header = (core.IsMuted ? "🔇 " : "") + tab.Title; SaveSession(); };
+            core.NavigationCompleted += (_, args) => { tab.LastActiveUtc = DateTime.UtcNow; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) { Address.Text = core.Source; Status.Text = args.IsSuccess ? string.Empty : "页面加载失败。"; } if (args.IsSuccess) AddHistory(core.DocumentTitle, core.Source); tab.Item.Header = (core.IsMuted ? "🔇 " : "") + (tab.Title ?? "加载中"); SaveSession(); };
             core.NavigationStarting += (_, _) => { if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) Status.Text = "正在加载…"; };
             core.NewWindowRequested += (_, args) => { args.Handled = true; if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var newUri) && (newUri.Scheme == "http" || newUri.Scheme == "https")) CreateTab(args.Uri); };
             core.NavigationStarting += (navigationSender, navigationArgs) =>
@@ -1139,13 +1188,7 @@ public sealed partial class MainWindow : Window
                 }
             };
             core.PermissionRequested += Core_PermissionRequested;
-            var savedRules = LoadPermissionRules();
-            core.PermissionRequested += (_, args) =>
-            {
-                if (!IsSafeWebUrl(args.Uri)) return;
-                string key = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + "|" + args.PermissionKind;
-                if (savedRules.TryGetValue(key, out bool allowed)) args.State = allowed ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
-            };
+            core.ContainsFullScreenElementChanged += (_, _) => OnContainsFullScreenElementChanged(tab, core);
             WirePageFeatures(tab, core);
             core.ServerCertificateErrorDetected += (_, args) => { args.Action = CoreWebView2ServerCertificateErrorAction.Cancel; ProtectionStats.Increment(ProtectionStats.Kind.Warning); Status.Text = "证书验证失败，已阻止连接。"; };
             core.DownloadStarting += DownloadManager.Starting;
@@ -1161,12 +1204,18 @@ public sealed partial class MainWindow : Window
         pin.Click += (_, _) => { tab.Pinned = !tab.Pinned; tab.Item.IsClosable = !tab.Pinned; pin.Text = tab.Pinned ? "取消固定" : "固定标签"; SaveSession(); };
         var duplicate = new MenuFlyoutItem { Text = "复制标签" };
         duplicate.Click += (_, _) => CreateTab(tab.View?.CoreWebView2?.Source ?? tab.Url);
+        var moveContainer = new MenuFlyoutSubItem { Text = "移动到容器", Icon = MenuIcon("\uE7C8") };
         var closeRight = new MenuFlyoutItem { Text = "关闭右侧标签" };
         closeRight.Click += (_, _) => CloseRightTabs(tab);
         var reopen = new MenuFlyoutItem { Text = "重新打开已关闭标签" };
         reopen.Click += (_, _) => ReopenLastClosedTab();
-        menu.Items.Add(pin); menu.Items.Add(duplicate); menu.Items.Add(closeRight); menu.Items.Add(reopen);
-        menu.Opening += (_, _) => { pin.Text = tab.Pinned ? "取消固定" : "固定标签"; reopen.IsEnabled = closedTabs.Count > 0 || closedTabUrls.Count > 0; };
+        menu.Items.Add(pin); menu.Items.Add(duplicate); menu.Items.Add(moveContainer); menu.Items.Add(closeRight); menu.Items.Add(reopen);
+        menu.Opening += (_, _) =>
+        {
+            pin.Text = tab.Pinned ? "取消固定" : "固定标签";
+            reopen.IsEnabled = closedTabs.Count > 0 || closedTabUrls.Count > 0;
+            PopulateMoveToContainerSubmenu(moveContainer, tab);
+        };
         return menu;
     }
 
@@ -1280,7 +1329,8 @@ public sealed partial class MainWindow : Window
         tab.View = null;
         tab.Hibernated = true;
         tab.Item.Tag = null;
-        tab.Item.Header = tab.Title + " · 已休眠";
+        tab.Item.Header = "💤 " + tab.Title + " · 已休眠";
+        try { tab.Item.Opacity = 0.55; } catch { }
         SaveSession();
     }
 
@@ -1295,10 +1345,69 @@ public sealed partial class MainWindow : Window
             tab.Item.Tag = view;
             tab.Item.Header = tab.Title;
             tab.LastActiveUtc = DateTime.UtcNow;
+            FadeInTabItem(tab.Item);
             if (environment != null) _ = InitializeTabAsync(tab);
             SaveSession();
         }
         catch (Exception ex) { Status.Text = "恢复标签失败：" + ex.Message; }
+    }
+
+    // 手动“休眠全部后台标签”：跳过隐私窗口、当前选中、固定、已休眠以及有下载任务的标签。
+    private void HibernateAllBackgroundTabs()
+    {
+        if (privateMode) { Status.Text = "隐私窗口不使用标签休眠。"; return; }
+        var activeItem = Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem;
+        int before = browserTabs.Count(t => t.Hibernated);
+        foreach (var tab in browserTabs.ToList())
+        {
+            if (tab.Hibernated || tab.Pinned) continue;
+            if (activeItem != null && tab.Item == activeItem) continue;
+            HibernateTab(tab); // HibernateTab 内部会跳过无 WebView 或有活动下载的标签
+        }
+        int changed = browserTabs.Count(t => t.Hibernated) - before;
+        Status.Text = changed > 0
+            ? "已休眠 " + changed + " 个后台标签以释放内存（当前标签、固定标签与下载中的标签已跳过）。"
+            : "没有可休眠的后台标签：当前标签、固定标签、下载中或已休眠的标签会被跳过。";
+    }
+
+    // 一键唤醒所有已休眠标签：逐个重建 WebView2，容器标签会沿用其原有隔离环境。
+    private void WakeAllHibernatedTabs()
+    {
+        var hibernated = browserTabs.Where(t => t.Hibernated).ToList();
+        if (hibernated.Count == 0) { Status.Text = "没有已休眠的标签。"; return; }
+        int n = 0;
+        foreach (var tab in hibernated)
+        {
+            try { ResumeTab(tab); n++; }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine("唤醒标签失败：" + ex); }
+        }
+        Status.Text = "正在唤醒 " + n + " 个标签，页面将重新加载…";
+    }
+
+    // 唤醒时的标签头淡入反馈。WebView2 是原生控件，网页内容区无法做 XAML 透明动画，因此在标签头上表现。
+    private static void FadeInTabItem(Microsoft.UI.Xaml.Controls.TabViewItem item)
+    {
+        if (item == null) return;
+        try
+        {
+            item.Opacity = 0.45;
+            var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                From = 0.45,
+                To = 1.0,
+                Duration = new Microsoft.UI.Xaml.Duration(TimeSpan.FromMilliseconds(420)),
+                EnableDependentAnimation = true
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, item);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "Opacity");
+            var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+            sb.Children.Add(anim);
+            sb.Begin();
+        }
+        catch
+        {
+            try { item.Opacity = 1.0; } catch { }
+        }
     }
 
     private void RefreshBookmarkBar()
@@ -1481,7 +1590,7 @@ public sealed partial class MainWindow : Window
                 try
                 {
                     if (!Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var reqUri)) return;
-                    if (AdBlocker.ShouldBlock(reqUri, out bool tracker))
+                    if (AdBlocker.ShouldBlock(reqUri, out bool tracker) && !IsAdBlockException(reqUri.Host))
                     {
                         AdBlocker.Record(reqUri, tracker);
                         e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "Content-Type: text/plain");
@@ -1503,22 +1612,74 @@ public sealed partial class MainWindow : Window
         };
         core.SourceChanged += (_, _) => { if (IsActiveTab(tab)) UpdateSiteInfo(core.Source); };
         WirePasswordAutofill(core);
-        try { Gestures_Attach(tab, core); } catch (Exception gex) { AppLog.Write("GESTURE", gex.Message); }
+        // 已移除鼠标手势 / 超级拖拽注入：恢复 WebView2 原生右键菜单、中键自动滚动与 Ctrl+滚轮缩放。
+        try { core.Settings.AreDefaultContextMenusEnabled = true; core.Settings.IsZoomControlEnabled = true; } catch { }
+        try { AttachContextMenu(core); } catch { }
+        try { AttachRegionCapture(core); } catch { }
         try { Containers_AttachTab(tab, core); } catch { }
+        try { AttachUserscriptNavigation(core); } catch (Exception ex) { AppLog.Write("USERSCRIPT", "导航/脚本接线失败：" + ex.Message); }
+
+        // 自定义元素隐藏规则（## / #@#）的文档级注入 + 元素点选回传。
+        try
+        {
+            AdBlocker.UserExceptions = preferences.AdBlockExceptions ?? new List<string>();
+            _ = AdBlocker.RegisterHidingScriptAsync(core);
+            core.WebMessageReceived += (sender, args) =>
+            {
+                try
+                {
+                    var json = args.WebMessageAsJson;
+                    if (string.IsNullOrEmpty(json) || json.IndexOf("__cgPick", StringComparison.Ordinal) < 0) return;
+                    using var doc = System.Text.Json.JsonDocument.Parse(json);
+                    if (!doc.RootElement.TryGetProperty("__cgPick", out var flag) ||
+                        flag.ValueKind != System.Text.Json.JsonValueKind.True) return;
+                    string ph = doc.RootElement.TryGetProperty("host", out var he) ? he.GetString() : "";
+                    string sel = doc.RootElement.TryGetProperty("selector", out var se) ? se.GetString() : "";
+                    string rule = AdBlocker.AddCosmeticRule(ph, sel);
+                    if (rule == null)
+                    {
+                        Status.Text = "元素选择器：选择器为空、过长或含非法字符，未添加。";
+                        return;
+                    }
+                    _ = sender.ExecuteScriptAsync(AdBlocker.BuildHidingBootstrap());
+                    Status.Text = "已添加并应用元素屏蔽规则：" + rule + "（可在 隐私与站点数据 → 自定义规则 中管理）";
+                }
+                catch (Exception ex) { AppLog.Write("ADBLOCK", "元素选择器消息处理失败：" + ex.Message); }
+            };
+        }
+        catch (Exception ex) { AppLog.Write("ADBLOCK", "注入元素隐藏脚本失败：" + ex.Message); }
     }
 
     private bool permissionDialogOpen;
     private async void Core_PermissionRequested(CoreWebView2 sender, CoreWebView2PermissionRequestedEventArgs args)
     {
         args.State = CoreWebView2PermissionState.Deny;
-        if (privateMode || permissionDialogOpen || !IsSafeWebUrl(args.Uri)) return;
+        if (privateMode || !IsSafeWebUrl(args.Uri)) return;
+
+        // 已“记住此网站的选择”：直接套用保存的决定，不再弹窗；
+        // 也避免弹窗结果覆盖已保存规则（旧实现里弹窗处理器会覆盖自动套用）。
+        string origin = "";
+        try { origin = new Uri(args.Uri).GetLeftPart(UriPartial.Authority); } catch { }
+        if (!string.IsNullOrEmpty(origin))
+        {
+            var rememberedRules = LoadPermissionRules();
+            if (rememberedRules.TryGetValue(origin + "|" + args.PermissionKind, out bool rememberedAllow))
+            {
+                args.State = rememberedAllow ? CoreWebView2PermissionState.Allow : CoreWebView2PermissionState.Deny;
+                return;
+            }
+        }
+
+        // 已有一个权限弹窗在显示时不叠加第二个弹窗（保持上面的默认拒绝）。
+        if (permissionDialogOpen) return;
+
         var deferral = args.GetDeferral();
         permissionDialogOpen = true;
         try
         {
             var remember = new CheckBox { Content = "记住此网站的选择" };
             var panel = new StackPanel { Spacing = 8 };
-            panel.Children.Add(new TextBlock { Text = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + " 请求权限：" + args.PermissionKind, TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(new TextBlock { Text = origin + " 请求权限：" + args.PermissionKind, TextWrapping = TextWrapping.Wrap });
             panel.Children.Add(remember);
             var result = await new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "站点权限请求", Content = panel, PrimaryButtonText = "允许", SecondaryButtonText = "拒绝", CloseButtonText = "取消" }.ShowAsync();
             bool allow = result == ContentDialogResult.Primary;
@@ -1526,7 +1687,7 @@ public sealed partial class MainWindow : Window
             if (remember.IsChecked == true)
             {
                 var rules = LoadPermissionRules();
-                string key = new Uri(args.Uri).GetLeftPart(UriPartial.Authority) + "|" + args.PermissionKind;
+                string key = origin + "|" + args.PermissionKind;
                 rules[key] = allow;
                 await SaveListAsync("permissions.json", rules.Select(pair => new PermissionRule { Key = pair.Key, Allow = pair.Value }));
             }
@@ -1546,6 +1707,132 @@ public sealed partial class MainWindow : Window
         }
         catch { return new(); }
     }
+
+    // ================= 站点权限管理（摄像头 / 麦克风 / 通知等） =================
+    private async Task ShowPermissionManagerAsync()
+    {
+        var listPanel = new StackPanel { Spacing = 8 };
+
+        void Rebuild()
+        {
+            listPanel.Children.Clear();
+            var rules = LoadPermissionRules();
+            if (rules.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "还没有保存任何站点权限决定。网页请求摄像头、麦克风、通知等权限时，在弹窗里选择“允许/拒绝”并勾选“记住此网站的选择”，就会列在这里。",
+                    Opacity = 0.7,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                return;
+            }
+
+            foreach (var kv in rules.OrderBy(p => p.Key))
+            {
+                string key = kv.Key;
+                bool allow = kv.Value;
+                int sep = key.LastIndexOf('|');
+                string siteOrigin = sep > 0 ? key.Substring(0, sep) : key;
+                string kind = sep > 0 ? key.Substring(sep + 1) : "";
+
+                var title = new TextBlock
+                {
+                    Text = siteOrigin,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                var sub = new TextBlock
+                {
+                    Text = TranslatePermissionKind(kind) + " · " + (allow ? "允许" : "拒绝"),
+                    Opacity = 0.8
+                };
+                var info = new StackPanel { Spacing = 2 };
+                info.Children.Add(title);
+                info.Children.Add(sub);
+
+                var toggle = new Button { Content = allow ? "改为拒绝" : "改为允许" };
+                toggle.Click += async (_, _) =>
+                {
+                    var current = LoadPermissionRules();
+                    current[key] = !allow;
+                    await SaveListAsync("permissions.json", current.Select(p => new PermissionRule { Key = p.Key, Allow = p.Value }));
+                    Rebuild();
+                };
+
+                var del = new Button { Content = "删除" };
+                del.Click += async (_, _) =>
+                {
+                    var current = LoadPermissionRules();
+                    current.Remove(key);
+                    await SaveListAsync("permissions.json", current.Select(p => new PermissionRule { Key = p.Key, Allow = p.Value }));
+                    Rebuild();
+                };
+
+                var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                btnRow.Children.Add(toggle);
+                btnRow.Children.Add(del);
+
+                var card = new StackPanel { Spacing = 4, Margin = new Thickness(0, 0, 0, 10) };
+                card.Children.Add(info);
+                card.Children.Add(btnRow);
+                listPanel.Children.Add(card);
+            }
+        }
+
+        Rebuild();
+
+        var clearAll = new Button { Content = "清空全部规则" };
+        clearAll.Click += async (_, _) =>
+        {
+            await SaveListAsync("permissions.json", new List<PermissionRule>());
+            Rebuild();
+        };
+
+        var host = new StackPanel { Spacing = 8 };
+        host.Children.Add(listPanel);
+        host.Children.Add(clearAll);
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = Tabs.XamlRoot,
+            Title = "站点权限管理",
+            Content = new ScrollViewer { Content = host, MaxHeight = 480, Width = 460 },
+            PrimaryButtonText = "完成",
+            DefaultButton = ContentDialogButton.Primary
+        };
+        await dlg.ShowAsync();
+    }
+
+    private static string TranslatePermissionKind(string kind) => kind switch
+    {
+        "Camera" => "摄像头",
+        "Microphone" => "麦克风",
+        "Notifications" => "通知",
+        "Geolocation" => "位置信息",
+        "OtherSensors" => "其他传感器",
+        "ClipboardRead" => "读取剪贴板",
+        "PersistentDataAccess" => "持久化数据访问",
+        "WindowManagement" => "窗口管理",
+        _ => string.IsNullOrWhiteSpace(kind) ? "权限" : kind
+    };
+
+    /// <summary>当前主机是否在“每站点放行”名单内（命中父域也视为放行）。</summary>
+    private bool IsAdBlockException(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        var list = preferences.AdBlockExceptions;
+        if (list == null || list.Count == 0) return false;
+        host = host.Trim().ToLowerInvariant();
+        foreach (var raw in list)
+        {
+            var a = (raw ?? string.Empty).Trim().ToLowerInvariant();
+            if (a.Length == 0) continue;
+            if (host == a || host.EndsWith("." + a, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
     private async Task ConfirmExternalNavigationAsync(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || (uri.Scheme != "mailto" && uri.Scheme != "tel")) { Status.Text = "为安全起见，已阻止该外部协议。"; return; }
@@ -1640,10 +1927,8 @@ public sealed partial class MainWindow : Window
         };
 
         var showTabs = new ToggleSwitch { Header = "显示标签栏", IsOn = preferences.ShowTabs };
-        var showStatus = new ToggleSwitch { Header = "显示状态信息", IsOn = preferences.ShowStatus };
         var showBookmarks = new ToggleSwitch { Header = "显示书签栏", IsOn = preferences.ShowBookmarks };
         showTabs.Toggled += async (_, _) => { preferences.ShowTabs = showTabs.IsOn; Tabs.Visibility = showTabs.IsOn ? Visibility.Visible : Visibility.Collapsed; await SavePreferencesAsync(); };
-        showStatus.Toggled += async (_, _) => { preferences.ShowStatus = showStatus.IsOn; Status.Visibility = showStatus.IsOn ? Visibility.Visible : Visibility.Collapsed; await SavePreferencesAsync(); };
         showBookmarks.Toggled += async (_, _) => { preferences.ShowBookmarks = showBookmarks.IsOn; UpdateBookmarkBarVisibility(); await SavePreferencesAsync(); };
 
         ContentDialog settingsDialog = null;
@@ -1750,7 +2035,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(startup); panel.Children.Add(newTabMode); panel.Children.Add(newTabHint);
         panel.Children.Add(new TextBlock { Text = "搜索与外观", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
         panel.Children.Add(search); panel.Children.Add(theme); panel.Children.Add(fontSize);
-        panel.Children.Add(showTabs); panel.Children.Add(showStatus); panel.Children.Add(showBookmarks);
+        panel.Children.Add(showTabs); panel.Children.Add(showBookmarks);
         panel.Children.Add(new TextBlock { Text = "标签休眠：后台标签闲置约 15 分钟后自动释放内存，重新选中时自动恢复。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
         panel.Children.Add(new TextBlock { Text = "快捷键与向导", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
         panel.Children.Add(shortcutsButton); panel.Children.Add(wizardButton);
@@ -1811,9 +2096,8 @@ public sealed partial class MainWindow : Window
         var wizardStartup = new ComboBox { Header = "启动时", ItemsSource = new[] { "打开主页", "恢复上次标签页" }, SelectedIndex = preferences.StartupMode == "restore" ? 1 : 0 };
         var wizardNewTab = new ComboBox { Header = "新建标签页", ItemsSource = new[] { "打开主页", "空白页", "由扩展控制（如有）", "内置快速拨号页" }, SelectedIndex = preferences.NewTabMode == "blank" ? 1 : preferences.NewTabMode == "extension" ? 2 : preferences.NewTabMode == "builtin" ? 3 : 0 };
         var wizardBookmarks = new ToggleSwitch { Header = "显示书签栏", IsOn = preferences.ShowBookmarks };
-        var wizardStatus = new ToggleSwitch { Header = "显示状态信息", IsOn = preferences.ShowStatus };
         var wizardFindBar = new ToggleSwitch { Header = "启用页面内悬浮查找条", IsOn = preferences.FindBarEnabled };
-        step3.Children.Add(wizardStartup); step3.Children.Add(wizardNewTab); step3.Children.Add(wizardBookmarks); step3.Children.Add(wizardStatus); step3.Children.Add(wizardFindBar);
+        step3.Children.Add(wizardStartup); step3.Children.Add(wizardNewTab); step3.Children.Add(wizardBookmarks); step3.Children.Add(wizardFindBar);
 
         var step4 = new StackPanel { Spacing = 8 };
         step4.Children.Add(new TextBlock { Text = "第 4 步：快捷键一览。完成后可在“设置 → 自定义键盘快捷键”中随时修改。", TextWrapping = TextWrapping.Wrap });
@@ -1828,7 +2112,36 @@ public sealed partial class MainWindow : Window
         var wizardAiModel = new TextBox { Header = "模型名称", Text = "gpt-4o-mini" };
         step5.Children.Add(wizardAiEnable); step5.Children.Add(wizardAiEndpoint); step5.Children.Add(wizardAiKey); step5.Children.Add(wizardAiModel);
 
-        steps.Add(step1); steps.Add(step2); steps.Add(step3); steps.Add(step4); steps.Add(step5);
+        // 第 0 步：欢迎页（logo + 版本 + 简介 + 淡入/轻微缩放动画）。
+        var welcome = new StackPanel { Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 8, 0, 0) };
+        var welcomeLogo = new Image { Width = 104, Height = 104, HorizontalAlignment = HorizontalAlignment.Center };
+        try { welcomeLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-128x128.png"))); } catch { }
+        var ver = typeof(MainWindow).Assembly.GetName().Version;
+        string verText = ver != null ? ("v" + ver.Major + "." + ver.Minor + "." + ver.Build) : "v1.0.0";
+        welcome.Children.Add(welcomeLogo);
+        welcome.Children.Add(new TextBlock { Text = "欢迎使用晁光高速浏览器 " + verText, FontSize = 24, FontWeight = Microsoft.UI.Text.FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
+        welcome.Children.Add(new TextBlock { Text = "本地优先、开源免费：广告与跟踪拦截、容器多账号隔离、加密密码保险库、稍后读与本地知识库、局域网快传、AI 助手等。\n下面用几步完成基础设置；也可以直接跳过，之后随时在“设置”中调整。", TextWrapping = TextWrapping.Wrap, Opacity = 0.82, TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 460 });
+        welcome.Opacity = 0;
+        welcome.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
+        var scaleT = new Microsoft.UI.Xaml.Media.ScaleTransform { ScaleX = 0.9, ScaleY = 0.9 };
+        welcome.RenderTransform = scaleT;
+        var welcomeDuration = new Microsoft.UI.Xaml.Duration(TimeSpan.FromMilliseconds(700));
+        var fadeAnim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 0, To = 1, Duration = welcomeDuration, EnableDependentAnimation = true };
+        var sxAnim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 0.9, To = 1, Duration = welcomeDuration, EnableDependentAnimation = true };
+        var syAnim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 0.9, To = 1, Duration = welcomeDuration, EnableDependentAnimation = true };
+        var storyboard = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(fadeAnim, welcome);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(fadeAnim, "Opacity");
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(sxAnim, scaleT);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(sxAnim, "ScaleX");
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(syAnim, scaleT);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(syAnim, "ScaleY");
+        storyboard.Children.Add(fadeAnim);
+        storyboard.Children.Add(sxAnim);
+        storyboard.Children.Add(syAnim);
+        welcome.Loaded += (_, _) => { try { storyboard.Begin(); } catch { welcome.Opacity = 1; } };
+
+        steps.Add(welcome); steps.Add(step1); steps.Add(step2); steps.Add(step3); steps.Add(step4); steps.Add(step5);
         foreach (var step in steps) { step.Visibility = Visibility.Collapsed; host.Children.Add(step); }
 
         var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "首次使用设置（1/4）", Content = new ScrollViewer { Content = host, MaxHeight = 560 }, PrimaryButtonText = "下一步", CloseButtonText = "跳过" };
@@ -1837,8 +2150,9 @@ public sealed partial class MainWindow : Window
             currentStep = Math.Clamp(index, 0, steps.Count - 1);
             for (int i = 0; i < steps.Count; i++) steps[i].Visibility = i == currentStep ? Visibility.Visible : Visibility.Collapsed;
             dialog.Title = "首次使用设置（" + (currentStep + 1) + "/" + steps.Count + "）";
-            dialog.PrimaryButtonText = currentStep == steps.Count - 1 ? "完成" : "下一步";
-            dialog.SecondaryButtonText = currentStep == 0 ? null : "上一步";
+        // “上一步/下一步”位置互换：上一步放主按钮（左），下一步放次按钮（右）。
+        dialog.PrimaryButtonText = currentStep == 0 ? null : "上一步";
+        dialog.SecondaryButtonText = currentStep == steps.Count - 1 ? "完成" : "下一步";
         }
         ShowStep(0);
 
@@ -1853,7 +2167,6 @@ public sealed partial class MainWindow : Window
             preferences.StartupMode = wizardStartup.SelectedIndex == 1 ? "restore" : "homepage";
             preferences.NewTabMode = wizardNewTab.SelectedIndex == 3 ? "builtin" : wizardNewTab.SelectedIndex == 2 ? "extension" : wizardNewTab.SelectedIndex == 1 ? "blank" : "homepage";
             preferences.ShowBookmarks = wizardBookmarks.IsOn;
-            preferences.ShowStatus = wizardStatus.IsOn;
             preferences.FindBarEnabled = wizardFindBar.IsOn;
             preferences.AiEnabled = wizardAiEnable.IsOn;
             preferences.AiEndpoint = wizardAiEndpoint.Text?.Trim() ?? "";
@@ -1864,10 +2177,15 @@ public sealed partial class MainWindow : Window
             await SavePreferencesAsync();
         }
 
-        dialog.PrimaryButtonClick += async (_, args) =>
+        dialog.PrimaryButtonClick += (_, args) =>
         {
             args.Cancel = true;
-            if (currentStep == 0)
+            if (currentStep > 0) ShowStep(currentStep - 1);
+        };
+        dialog.SecondaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            if (currentStep == 1)
             {
                 var normalized = NormalizeHomepage(homepageBox.Text);
                 if (normalized == null) { homepageHint.Text = "请输入有效网址，例如 https://www.baidu.com/（可省略 https://）。"; return; }
@@ -1877,7 +2195,6 @@ public sealed partial class MainWindow : Window
             await ApplyAsync();
             dialog.Hide();
         };
-        dialog.SecondaryButtonClick += (_, args) => { args.Cancel = true; if (currentStep > 0) ShowStep(currentStep - 1); };
 
         await dialog.ShowAsync();
         if (!preferences.WizardCompleted) { preferences.WizardCompleted = true; await SavePreferencesAsync(); }
@@ -2033,7 +2350,6 @@ public sealed partial class MainWindow : Window
     }
 
     private async void PrintPreview_Click(object sender, RoutedEventArgs e) => await PrintAsync(CoreWebView2PrintDialogKind.Browser);
-    private async void SystemPrint_Click(object sender, RoutedEventArgs e) => await PrintAsync(CoreWebView2PrintDialogKind.System);
     private async Task PrintAsync(CoreWebView2PrintDialogKind kind)
     {
         try
@@ -2197,13 +2513,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static string ShortExtensionName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return "扩展";
-        name = name.Trim();
-        return name.Length <= 10 ? name : name.Substring(0, 10) + "…";
-    }
-
     private ExtensionRecord GetExtensionRecord(string id) => preferences.ExtensionRecords?.FirstOrDefault(record => record.Id == id);
 
     private static string ReadNewTabOverride(JsonElement manifest)
@@ -2266,11 +2575,27 @@ public sealed partial class MainWindow : Window
         if (changed) await SavePreferencesAsync();
         foreach (var extension in extensions.Where(item => preferences.PinnedExtensions.Contains(item.Id)))
         {
-            var label = new TextBlock { Text = ShortExtensionName(extension.Name), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            content.Children.Add(new FontIcon { Glyph = "\uE7B8", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 13 });
-            content.Children.Add(label);
-            var button = new Button { Content = content, Padding = new Thickness(10, 4, 10, 4), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8) };
+            var record = GetExtensionRecord(extension.Id);
+            var button = new Button
+            {
+                Width = 36,
+                Height = 36,
+                Padding = new Thickness(0),
+                Margin = new Thickness(1),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(8),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var extensionIcon = LoadExtensionIcon(record);
+            if (extensionIcon != null)
+            {
+                button.Content = new Image { Width = 18, Height = 18, Source = extensionIcon, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            }
+            else
+            {
+                button.Content = new FontIcon { Glyph = "\uE7B8", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 15 };
+            }
             button.Opacity = extension.IsEnabled ? 1.0 : 0.5;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, extension.Name);
             ToolTipService.SetToolTip(button, extension.Name + "\n" + extension.Id + (extension.IsEnabled ? "" : "\n（已停用）"));
@@ -2279,6 +2604,63 @@ public sealed partial class MainWindow : Window
             ExtensionPinnedBar.Children.Add(button);
         }
         ExtensionPinnedBar.Visibility = ExtensionPinnedBar.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // 从扩展解压目录的 manifest.json 读取扩展自身图标（icons / action.default_icon）；失败返回 null 由调用方回退通用图标。
+    private static Microsoft.UI.Xaml.Media.ImageSource LoadExtensionIcon(ExtensionRecord record)
+    {
+        try
+        {
+            string folder = record?.Folder;
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return null;
+            string manifestPath = Path.Combine(folder, "manifest.json");
+            if (!File.Exists(manifestPath)) return null;
+            using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            var root = document.RootElement;
+            string relPath = null;
+            int bestSize = -1;
+            if (root.TryGetProperty("icons", out var icons) && icons.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in icons.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.String) continue;
+                    int size = int.TryParse(prop.Name, out var parsed) ? parsed : 0;
+                    if (size >= bestSize) { bestSize = size; relPath = prop.Value.GetString(); }
+                }
+            }
+            foreach (var actionKey in new[] { "action", "browser_action", "page_action" })
+            {
+                if (!root.TryGetProperty(actionKey, out var action) || action.ValueKind != JsonValueKind.Object) continue;
+                if (!action.TryGetProperty("default_icon", out var defaultIcon)) continue;
+                if (defaultIcon.ValueKind == JsonValueKind.String)
+                {
+                    if (bestSize < 32) { bestSize = 32; relPath = defaultIcon.GetString(); }
+                }
+                else if (defaultIcon.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in defaultIcon.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String) continue;
+                        int size = int.TryParse(prop.Name, out var parsed) ? parsed : 0;
+                        if (size >= bestSize) { bestSize = size; relPath = prop.Value.GetString(); }
+                    }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(relPath)) return null;
+            relPath = relPath.TrimStart(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            string fullPath = Path.GetFullPath(Path.Combine(folder, relPath));
+            if (!File.Exists(fullPath)) return null;
+            if (fullPath.EndsWith(".svg", StringComparison.OrdinalIgnoreCase)) return null;
+            string fileUri = "file:///" + fullPath.Replace(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+            bitmap.UriSource = new Uri(fileUri, UriKind.Absolute);
+            return bitmap;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine("加载扩展图标失败：" + ex.Message);
+            return null;
+        }
     }
 
     private FrameworkElement BuildExtensionRow(CoreWebView2BrowserExtension extension)
