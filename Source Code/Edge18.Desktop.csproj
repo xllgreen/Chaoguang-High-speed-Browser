@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <Version>1.0.1</Version>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <UseWinUI>true</UseWinUI>
@@ -50,6 +51,12 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
     <Content Include="favicon-set\favicon-16x16.png;favicon-set\favicon-32x32.png;favicon-set\favicon-48x48.png;favicon-set\favicon-64x64.png;favicon-set\favicon-128x128.png;favicon-set\favicon-256x256.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <!-- 内置扩展：万象星核 NovaBay（Card-master-browser-extension-public-main） -->
+    <Content Include="Plugin\Card-master-browser-extension-public-main\extension-dist\chromium.crx">
+      <Link>BuiltInExtensions\novabay.crx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

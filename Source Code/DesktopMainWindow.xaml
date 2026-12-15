@@ -21,7 +21,7 @@
 
     <controls:TabView x:Name="Tabs" Grid.Row="1" Margin="6,0,6,0" IsAddTabButtonVisible="True" AddTabButtonClick="AddTab_Click" TabCloseRequested="CloseTab_Click" SelectionChanged="Tabs_SelectionChanged" CanReorderTabs="True" CanDragTabs="True" TabWidthMode="SizeToContent" CloseButtonOverlayMode="OnPointerOver" />
 
-    <StackPanel Grid.Row="2">
+    <StackPanel x:Name="ToolbarPanel" Grid.Row="2">
       <Grid Padding="8,2,8,6" ColumnSpacing="2">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto" />

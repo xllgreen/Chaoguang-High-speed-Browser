@@ -26,6 +26,9 @@ public sealed partial class MainWindow : Window
     private readonly List<string> searchQueries = new();
     private bool initializing;
     private bool extensionBarSeeded;
+    private static readonly SemaphoreSlim builtInExtensionGate = new(1, 1);
+    private const string BuiltInExtensionName = "万象星核 NovaBay";
+    private const string BuiltInExtensionFolder = "NovaBay";
     private readonly Stack<ClosedTabItem> closedTabs = new();
     private sealed class ClosedTabItem
     {
@@ -109,7 +112,45 @@ public sealed partial class MainWindow : Window
         public string Folder { get; set; }
         public string NewTabPage { get; set; }
         public bool Enabled { get; set; } = true;
+        public bool BuiltIn { get; set; }
     }
+    private sealed class ExtensionManifestDetails
+    {
+        public string Description { get; set; }
+        public string Version { get; set; }
+        public string Incognito { get; set; }
+        public string ServiceWorker { get; set; }
+        public string OptionsPage { get; set; }
+        public string PopupPage { get; set; }
+        public string NewTabPage { get; set; }
+        public string SidePanelPage { get; set; }
+        public List<string> Permissions { get; } = new();
+        public List<string> HostPermissions { get; } = new();
+    }
+    private static readonly Dictionary<string, string> FriendlyPermissionNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["alarms"] = "后台定时任务",
+        ["bookmarks"] = "书签",
+        ["clipboardWrite"] = "写入剪贴板",
+        ["cookies"] = "Cookie",
+        ["declarativeNetRequest"] = "网络请求拦截",
+        ["declarativeNetRequestWithHostAccess"] = "站点网络请求拦截",
+        ["downloads"] = "下载",
+        ["favicon"] = "网站图标",
+        ["history"] = "浏览历史",
+        ["notifications"] = "通知",
+        ["offscreen"] = "离屏文档",
+        ["search"] = "搜索",
+        ["scripting"] = "脚本注入",
+        ["sidePanel"] = "侧边栏",
+        ["storage"] = "本地存储",
+        ["tabs"] = "标签页",
+        ["topSites"] = "常用网站",
+        ["unlimitedStorage"] = "无限制存储",
+        ["userScripts"] = "用户脚本",
+        ["webNavigation"] = "导航事件",
+        ["webRequest"] = "网络请求"
+    };
     private static readonly (string Id, string Name)[] ShortcutActions =
     {
         ("newTab", "新建标签页"), ("closeTab", "关闭标签页"), ("reopenTab", "恢复关闭的标签"),
@@ -1171,7 +1212,12 @@ public sealed partial class MainWindow : Window
             tab.Hibernated = false;
             tab.LastActiveUtc = DateTime.UtcNow;
             var core = tab.View.CoreWebView2;
-            if (!privateMode && !extensionBarSeeded) { extensionBarSeeded = true; await RefreshExtensionUiAsync(core); }
+            if (!privateMode && !extensionBarSeeded)
+            {
+                extensionBarSeeded = true;
+                await EnsureBuiltInExtensionAsync(core);
+                await RefreshExtensionUiAsync(core);
+            }
             core.SourceChanged += (_, _) => { tab.Url = core.Source; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item && !addressEditing) Address.Text = tab.Url; SaveSession(); };
             core.DocumentTitleChanged += (_, _) => { Trace("title event tab=" + tab.Id.Substring(0, 6) + " title=" + core.DocumentTitle); tab.Title = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "加载中" : core.DocumentTitle; tab.Item.Header = (core.IsMuted ? "🔇 " : "") + tab.Title; SaveSession(); };
             core.NavigationCompleted += (_, args) => { tab.LastActiveUtc = DateTime.UtcNow; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) { Address.Text = core.Source; Status.Text = args.IsSuccess ? string.Empty : "页面加载失败。"; } if (args.IsSuccess) AddHistory(core.DocumentTitle, core.Source); tab.Item.Header = (core.IsMuted ? "🔇 " : "") + (tab.Title ?? "加载中"); SaveSession(); };
@@ -2117,7 +2163,7 @@ public sealed partial class MainWindow : Window
         var welcomeLogo = new Image { Width = 104, Height = 104, HorizontalAlignment = HorizontalAlignment.Center };
         try { welcomeLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-128x128.png"))); } catch { }
         var ver = typeof(MainWindow).Assembly.GetName().Version;
-        string verText = ver != null ? ("v" + ver.Major + "." + ver.Minor + "." + ver.Build) : "v1.0.0";
+        string verText = ver != null ? ("v" + ver.Major + "." + ver.Minor + "." + ver.Build) : "v1.0.1";
         welcome.Children.Add(welcomeLogo);
         welcome.Children.Add(new TextBlock { Text = "欢迎使用晁光高速浏览器 " + verText, FontSize = 24, FontWeight = Microsoft.UI.Text.FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
         welcome.Children.Add(new TextBlock { Text = "本地优先、开源免费：广告与跟踪拦截、容器多账号隔离、加密密码保险库、稍后读与本地知识库、局域网快传、AI 助手等。\n下面用几步完成基础设置；也可以直接跳过，之后随时在“设置”中调整。", TextWrapping = TextWrapping.Wrap, Opacity = 0.82, TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 460 });
@@ -2426,55 +2472,7 @@ public sealed partial class MainWindow : Window
             target = Path.Combine(root, safe + "_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(target);
             using var stream = await file.OpenStreamForReadAsync();
-            using var reader = new BinaryReader(stream);
-            if (new string(reader.ReadChars(4)) != "Cr24") throw new InvalidDataException("不是有效 CRX 文件。");
-            uint version = reader.ReadUInt32();
-            long zipOffset;
-            if (version == 3)
-            {
-                uint headerLength = reader.ReadUInt32();
-                if (headerLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position) throw new InvalidDataException("CRX3 头无效。");
-                zipOffset = stream.Position + headerLength;
-            }
-            else if (version == 2)
-            {
-                uint publicKeyLength = reader.ReadUInt32(); uint signatureLength = reader.ReadUInt32();
-                long headerLength = (long)publicKeyLength + signatureLength;
-                if (publicKeyLength == 0 || signatureLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position)
-                    throw new InvalidDataException("CRX2 头无效。");
-                zipOffset = stream.Position + headerLength;
-            }
-            else throw new InvalidDataException("不支持的 CRX 版本：" + version);
-            if (zipOffset >= stream.Length) throw new InvalidDataException("CRX 内容为空或头损坏。");
-            long payloadLength = stream.Length - zipOffset;
-            if (payloadLength <= 0 || payloadLength > 512L * 1024 * 1024) throw new InvalidDataException("CRX 内容大小超出限制。");
-            string zipPath = target + ".package.zip";
-            try
-            {
-                stream.Position = zipOffset;
-                using (var zipStream = File.Create(zipPath)) stream.CopyTo(zipStream);
-                using (var archive = new ZipArchive(File.OpenRead(zipPath), ZipArchiveMode.Read))
-                {
-                    if (archive.Entries.Count > 10000) throw new InvalidDataException("扩展文件数量过多。");
-                    long totalLength = 0;
-                    foreach (var entry in archive.Entries)
-                    {
-                        totalLength = checked(totalLength + entry.Length);
-                        if (entry.Length > 128L * 1024 * 1024 || totalLength > 512L * 1024 * 1024)
-                            throw new InvalidDataException("扩展解压大小超出限制。");
-                        string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                        if (relative.Contains(':')) throw new InvalidDataException("扩展包含无效文件路径。");
-                        if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(x => x == "..")) throw new InvalidDataException("扩展包含越界文件路径。");
-                        string output = Path.GetFullPath(Path.Combine(target, relative));
-                        if (!output.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("扩展包含越界文件路径。");
-                        if (string.IsNullOrEmpty(Path.GetFileName(output))) { Directory.CreateDirectory(output); continue; }
-                        Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-                        using var src = entry.Open(); using var dst = File.Create(output); src.CopyTo(dst);
-                    }
-                    if (archive.Entries.Count == 0) throw new InvalidDataException("CRX 中没有任何扩展文件。");
-                }
-            }
-            finally { try { File.Delete(zipPath); } catch { } }
+            await ExtractCrxToFolderAsync(stream, target);
             string manifestPath = Path.Combine(target, "manifest.json");
             using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(manifestPath));
             var manifest = doc.RootElement;
@@ -2513,6 +2511,135 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // 将 CRX 解压到目标目录。包含 CRX2/CRX3 头校验、大小限制与 zip-slip 防护。
+    private static async Task ExtractCrxToFolderAsync(Stream stream, string target)
+    {
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+        if (new string(reader.ReadChars(4)) != "Cr24") throw new InvalidDataException("不是有效 CRX 文件。");
+        uint version = reader.ReadUInt32();
+        long zipOffset;
+        if (version == 3)
+        {
+            uint headerLength = reader.ReadUInt32();
+            if (headerLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position) throw new InvalidDataException("CRX3 头无效。");
+            zipOffset = stream.Position + headerLength;
+        }
+        else if (version == 2)
+        {
+            uint publicKeyLength = reader.ReadUInt32();
+            uint signatureLength = reader.ReadUInt32();
+            long headerLength = (long)publicKeyLength + signatureLength;
+            if (publicKeyLength == 0 || signatureLength == 0 || headerLength > 1024 * 1024 || headerLength > stream.Length - stream.Position)
+                throw new InvalidDataException("CRX2 头无效。");
+            zipOffset = stream.Position + headerLength;
+        }
+        else throw new InvalidDataException("不支持的 CRX 版本：" + version);
+        if (zipOffset >= stream.Length) throw new InvalidDataException("CRX 内容为空或头损坏。");
+        long payloadLength = stream.Length - zipOffset;
+        if (payloadLength <= 0 || payloadLength > 512L * 1024 * 1024) throw new InvalidDataException("CRX 内容大小超出限制。");
+        string zipPath = target + ".package.zip";
+        try
+        {
+            stream.Position = zipOffset;
+            using (var zipStream = File.Create(zipPath)) stream.CopyTo(zipStream);
+            using var archive = new ZipArchive(File.OpenRead(zipPath), ZipArchiveMode.Read);
+            if (archive.Entries.Count > 10000) throw new InvalidDataException("扩展文件数量过多。");
+            long totalLength = 0;
+            foreach (var entry in archive.Entries)
+            {
+                totalLength = checked(totalLength + entry.Length);
+                if (entry.Length > 128L * 1024 * 1024 || totalLength > 512L * 1024 * 1024)
+                    throw new InvalidDataException("扩展解压大小超出限制。");
+                string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                if (relative.Contains(':')) throw new InvalidDataException("扩展包含无效文件路径。");
+                if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(x => x == "..")) throw new InvalidDataException("扩展包含越界文件路径。");
+                string output = Path.GetFullPath(Path.Combine(target, relative));
+                if (!output.StartsWith(target + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("扩展包含越界文件路径。");
+                if (string.IsNullOrEmpty(Path.GetFileName(output))) { Directory.CreateDirectory(output); continue; }
+                Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+                using var src = entry.Open();
+                using var dst = File.Create(output);
+                src.CopyTo(dst);
+            }
+            if (archive.Entries.Count == 0) throw new InvalidDataException("CRX 中没有任何扩展文件。");
+        }
+        finally { try { File.Delete(zipPath); } catch { } }
+    }
+
+    // 内置“万象星核 NovaBay”扩展：首次运行时解压随程序分发的 CRX，并注册到 WebView2 配置文件。
+    private async Task EnsureBuiltInExtensionAsync(CoreWebView2 core)
+    {
+        if (privateMode || core == null) return;
+        await builtInExtensionGate.WaitAsync();
+        try
+        {
+            string crxPath = Path.Combine(AppContext.BaseDirectory, "BuiltInExtensions", "novabay.crx");
+            if (!File.Exists(crxPath)) { AppLog.Write("EXTENSION", "未找到内置扩展包：" + crxPath); return; }
+            string root = Path.Combine(appDataPath, "BuiltInExtensions");
+            string target = Path.Combine(root, BuiltInExtensionFolder);
+            Directory.CreateDirectory(root);
+            string marker = Path.Combine(target, ".crx-stamp");
+            string stamp = File.GetLastWriteTimeUtc(crxPath).Ticks + ":" + new FileInfo(crxPath).Length;
+            bool refreshed = false;
+            if (!File.Exists(Path.Combine(target, "manifest.json")) || !File.Exists(marker) || File.ReadAllText(marker) != stamp)
+            {
+                if (Directory.Exists(target)) try { Directory.Delete(target, true); } catch { }
+                Directory.CreateDirectory(target);
+                using (var stream = File.OpenRead(crxPath)) await ExtractCrxToFolderAsync(stream, target);
+                File.WriteAllText(marker, stamp);
+                refreshed = true;
+                AppLog.Write("EXTENSION", "内置扩展已解压到：" + target);
+            }
+            var installed = (await core.Profile.GetBrowserExtensionsAsync()).ToList();
+            var existing = installed.FirstOrDefault(item => string.Equals(item.Name, BuiltInExtensionName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.Id, GetExtensionRecordIdForBuiltIn(), StringComparison.OrdinalIgnoreCase));
+            if (existing != null && refreshed)
+            {
+                try { await existing.RemoveAsync(); } catch { }
+                existing = null;
+            }
+            if (existing == null)
+            {
+                var extension = await core.Profile.AddBrowserExtensionAsync(target);
+                var live = await core.Profile.GetBrowserExtensionsAsync();
+                existing = live.FirstOrDefault(item => string.Equals(item.Id, extension.Id, StringComparison.OrdinalIgnoreCase))
+                    ?? live.FirstOrDefault(item => string.Equals(item.Name, extension.Name, StringComparison.OrdinalIgnoreCase))
+                    ?? extension;
+                AppLog.Write("EXTENSION", "内置扩展已注册，ID=" + existing.Id);
+            }
+            string newTabPage = null;
+            string manifestPath = Path.Combine(target, "manifest.json");
+            if (File.Exists(manifestPath))
+            {
+                using var document = JsonDocument.Parse(await File.ReadAllTextAsync(manifestPath));
+                newTabPage = ReadNewTabOverride(document.RootElement);
+            }
+            var record = preferences.ExtensionRecords.FirstOrDefault(item => item.Id == existing.Id || item.BuiltIn);
+            if (record == null)
+            {
+                record = new ExtensionRecord { Id = existing.Id };
+                preferences.ExtensionRecords.Add(record);
+            }
+            record.Id = existing.Id;
+            record.Name = existing.Name;
+            record.Folder = target;
+            record.NewTabPage = newTabPage;
+            record.Enabled = existing.IsEnabled;
+            record.BuiltIn = true;
+            if (!preferences.PinnedExtensions.Contains(existing.Id)) preferences.PinnedExtensions.Add(existing.Id);
+            await SavePreferencesAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("EXTENSION", "安装内置扩展失败：" + ex);
+            System.Diagnostics.Debug.WriteLine("安装内置扩展失败：" + ex);
+        }
+        finally { builtInExtensionGate.Release(); }
+    }
+
+    private string GetExtensionRecordIdForBuiltIn() =>
+        preferences.ExtensionRecords?.FirstOrDefault(item => item.BuiltIn)?.Id;
+
     private ExtensionRecord GetExtensionRecord(string id) => preferences.ExtensionRecords?.FirstOrDefault(record => record.Id == id);
 
     private static string ReadNewTabOverride(JsonElement manifest)
@@ -2521,6 +2648,66 @@ public sealed partial class MainWindow : Window
             && overrides.TryGetProperty("newtab", out var page) && page.ValueKind == JsonValueKind.String)
             return page.GetString();
         return null;
+    }
+
+    private static string ReadJsonString(JsonElement parent, string property)
+    {
+        if (parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String)
+            return value.GetString();
+        return null;
+    }
+
+    private static void ReadJsonStringArray(JsonElement parent, string property, List<string> target)
+    {
+        if (parent.ValueKind != JsonValueKind.Object || !parent.TryGetProperty(property, out var value) || value.ValueKind != JsonValueKind.Array) return;
+        foreach (var item in value.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.String) target.Add(item.GetString());
+    }
+
+    private static ExtensionManifestDetails ReadExtensionManifestDetails(ExtensionRecord record)
+    {
+        var result = new ExtensionManifestDetails();
+        string folder = record?.Folder;
+        if (string.IsNullOrWhiteSpace(folder) || !File.Exists(Path.Combine(folder, "manifest.json"))) return result;
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "manifest.json")));
+            var root = document.RootElement;
+            result.Description = ReadJsonString(root, "description");
+            result.Version = ReadJsonString(root, "version");
+            result.Incognito = ReadJsonString(root, "incognito");
+            result.NewTabPage = ReadNewTabOverride(root);
+            result.SidePanelPage = root.TryGetProperty("side_panel", out var sidePanel) ? ReadJsonString(sidePanel, "default_path") : null;
+            if (root.TryGetProperty("options_ui", out var optionsUi)) result.OptionsPage = ReadJsonString(optionsUi, "page");
+            foreach (var actionKey in new[] { "action", "browser_action", "page_action" })
+            {
+                if (!root.TryGetProperty(actionKey, out var action)) continue;
+                result.PopupPage = ReadJsonString(action, "default_popup");
+                if (result.PopupPage != null) break;
+            }
+            if (root.TryGetProperty("background", out var background)) result.ServiceWorker = ReadJsonString(background, "service_worker");
+            ReadJsonStringArray(root, "permissions", result.Permissions);
+            ReadJsonStringArray(root, "host_permissions", result.HostPermissions);
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine("读取扩展清单失败：" + ex.Message); }
+        return result;
+    }
+
+    private static string FriendlyPermissionName(string permission) =>
+        permission != null && FriendlyPermissionNames.TryGetValue(permission, out var name) ? name + "（" + permission + "）" : permission;
+
+    private static FrameworkElement BuildInfoLine(string label, string value)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(128) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var labelBlock = new TextBlock { Text = label, FontSize = 12, Opacity = 0.62, TextWrapping = TextWrapping.Wrap };
+        var valueBlock = new TextBlock { Text = value ?? string.Empty, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        Grid.SetColumn(labelBlock, 0);
+        Grid.SetColumn(valueBlock, 1);
+        grid.Children.Add(labelBlock);
+        grid.Children.Add(valueBlock);
+        return grid;
     }
 
     private bool TryMigrateExtensionRecord(CoreWebView2BrowserExtension extension)
@@ -2598,9 +2785,12 @@ public sealed partial class MainWindow : Window
             }
             button.Opacity = extension.IsEnabled ? 1.0 : 0.5;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, extension.Name);
-            ToolTipService.SetToolTip(button, extension.Name + "\n" + extension.Id + (extension.IsEnabled ? "" : "\n（已停用）"));
+            ToolTipService.SetToolTip(button, extension.Name + "\n" + extension.Id + "\n左键：打开插件页面　右键：详细信息" + (extension.IsEnabled ? "" : "\n（已停用）"));
             var target = extension;
-            button.Click += async (_, _) => await ShowExtensionActionsAsync(target);
+            var targetRecord = record;
+            // 左键：调出扩展本来的页面；右键：弹出扩展详细信息/管理菜单。
+            button.Click += async (_, _) => await OpenExtensionPageAsync(target, targetRecord);
+            button.RightTapped += async (_, _) => await ShowExtensionActionsAsync(target);
             ExtensionPinnedBar.Children.Add(button);
         }
         ExtensionPinnedBar.Visibility = ExtensionPinnedBar.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -2663,12 +2853,56 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private FrameworkElement BuildExtensionRow(CoreWebView2BrowserExtension extension)
+    private void OpenExtensionPageAt(string extensionId, string page)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId) || string.IsNullOrWhiteSpace(page)) return;
+        CreateTab("chrome-extension://" + extensionId + "/" + page.TrimStart('/', '\\'));
+    }
+
+    // 左键点击扩展图标：打开扩展本来的页面（popup / 新标签页 / 选项页 / 侧边栏页）。
+    private async Task OpenExtensionPageAsync(CoreWebView2BrowserExtension extension, ExtensionRecord record = null)
+    {
+        record ??= GetExtensionRecord(extension.Id);
+        var details = ReadExtensionManifestDetails(record);
+        string page = details.PopupPage ?? details.NewTabPage ?? details.OptionsPage ?? details.SidePanelPage;
+        if (string.IsNullOrWhiteSpace(page) && !string.IsNullOrWhiteSpace(record?.Folder))
+        {
+            if (File.Exists(Path.Combine(record.Folder, "popup.html"))) page = "popup.html";
+            else if (File.Exists(Path.Combine(record.Folder, "index.html"))) page = "index.html";
+        }
+        if (string.IsNullOrWhiteSpace(page)) { await ShowMessageAsync("扩展页面", "该扩展没有声明可打开的主页面。"); return; }
+        OpenExtensionPageAt(extension.Id, page);
+    }
+
+    private FrameworkElement BuildExtensionRow(CoreWebView2BrowserExtension extension, bool includeDetailsButton = true, Action<CoreWebView2BrowserExtension> showDetails = null)
     {
         var panel = new StackPanel { Spacing = 6, Padding = new Thickness(0, 4, 0, 4) };
         panel.Children.Add(new TextBlock { Text = extension.Name, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(new TextBlock { Text = extension.Id, Opacity = 0.6, FontSize = 12, TextWrapping = TextWrapping.Wrap });
-        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        var record = GetExtensionRecord(extension.Id);
+        if (includeDetailsButton)
+        {
+            var detailsLink = new Button { Content = "详细信息与设置…", HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+            detailsLink.Click += (_, _) =>
+            {
+                if (showDetails != null) showDetails(extension);
+                else _ = ShowExtensionActionsAsync(extension);
+            };
+            panel.Children.Add(detailsLink);
+        }
+        var controls = new StackPanel { Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var manageRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var details = ReadExtensionManifestDetails(record);
+        var openPage = new Button { Content = "打开插件页面", VerticalAlignment = VerticalAlignment.Center };
+        openPage.Click += async (_, _) => await OpenExtensionPageAsync(extension, record);
+        actionRow.Children.Add(openPage);
+        if (!string.IsNullOrWhiteSpace(details.OptionsPage))
+        {
+            var options = new Button { Content = "扩展选项", VerticalAlignment = VerticalAlignment.Center };
+            options.Click += (_, _) => OpenExtensionPageAt(extension.Id, details.OptionsPage);
+            actionRow.Children.Add(options);
+        }
         bool updating = false;
         var enabled = new ToggleSwitch { IsOn = extension.IsEnabled, OnContent = "启用", OffContent = "停用", VerticalAlignment = VerticalAlignment.Center };
         enabled.Toggled += async (_, _) =>
@@ -2690,7 +2924,8 @@ public sealed partial class MainWindow : Window
             await SavePreferencesAsync();
             await RefreshExtensionUiAsync();
         };
-        var record = GetExtensionRecord(extension.Id);
+        manageRow.Children.Add(enabled);
+        manageRow.Children.Add(pin);
         if (record != null && !string.IsNullOrWhiteSpace(record.NewTabPage))
         {
             var useAsNewTab = new Button { Content = preferences.NewTabMode == "extension" && preferences.NewTabOverrideId == extension.Id ? "新标签页：使用中" : "设为新标签页", VerticalAlignment = VerticalAlignment.Center };
@@ -2703,9 +2938,9 @@ public sealed partial class MainWindow : Window
                 await RefreshExtensionUiAsync();
                 Status.Text = "新标签页已改为由扩展“" + extension.Name + "”控制。";
             };
-            controls.Children.Add(useAsNewTab);
+            manageRow.Children.Add(useAsNewTab);
         }
-        var remove = new Button { Content = "移除", VerticalAlignment = VerticalAlignment.Center };
+        var remove = new Button { Content = record?.BuiltIn == true ? "内置扩展" : "移除", IsEnabled = record?.BuiltIn != true, VerticalAlignment = VerticalAlignment.Center };
         bool confirming = false;
         remove.Click += async (_, _) =>
         {
@@ -2728,20 +2963,47 @@ public sealed partial class MainWindow : Window
                 await RefreshExtensionUiAsync();
                 remove.Content = "已移除";
             }
-            catch (Exception ex) { confirming = false; remove.Content = "移除"; remove.IsEnabled = true; await ShowMessageAsync("移除扩展失败", ex.Message); }
+            catch (Exception ex) { confirming = false; remove.Content = record?.BuiltIn == true ? "内置扩展" : "移除"; remove.IsEnabled = true; await ShowMessageAsync("移除扩展失败", ex.Message); }
         };
-        controls.Children.Add(enabled); controls.Children.Add(pin); controls.Children.Add(remove);
+        manageRow.Children.Add(remove);
+        controls.Children.Add(actionRow);
+        controls.Children.Add(manageRow);
         panel.Children.Add(controls);
         return panel;
     }
 
+    // 右键扩展图标：显示与 Edge 扩展详情页一致的详细菜单。
     private async Task ShowExtensionActionsAsync(CoreWebView2BrowserExtension extension)
     {
+        var record = GetExtensionRecord(extension.Id);
+        var details = ReadExtensionManifestDetails(record);
+        var panel = new StackPanel { Spacing = 8, MinWidth = 600, Padding = new Thickness(0, 0, 16, 0) };
+        panel.Children.Add(new TextBlock { Text = "扩展详细信息", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        panel.Children.Add(BuildInfoLine("名称", extension.Name));
+        panel.Children.Add(BuildInfoLine("ID", extension.Id));
+        panel.Children.Add(BuildInfoLine("描述", details.Description));
+        panel.Children.Add(BuildInfoLine("版本", details.Version ?? "未知"));
+        panel.Children.Add(BuildInfoLine("来源", record?.BuiltIn == true ? "内置扩展" : "本地 CRX"));
+        panel.Children.Add(BuildInfoLine("权限", details.Permissions.Count == 0 ? "未声明" : string.Join("\n", details.Permissions.Select(FriendlyPermissionName))));
+        panel.Children.Add(BuildInfoLine("站点访问权限", details.HostPermissions.Count == 0 ? "未声明" : string.Join("\n", details.HostPermissions)));
+        panel.Children.Add(BuildInfoLine("在 InPrivate 中允许", details.Incognito switch
+        {
+            "spanning" => "是",
+            "split" => "是（独立配置文件）",
+            _ => "否"
+        }));
+        panel.Children.Add(BuildInfoLine("允许访问文件 URL", "否（WebView2 不提供文件 URL 访问授权）"));
+        panel.Children.Add(BuildInfoLine("收集错误", "否（WebView2 暂不支持）"));
+        panel.Children.Add(BuildInfoLine("允许用户脚本", details.Permissions.Contains("userScripts", StringComparer.OrdinalIgnoreCase) ? "是" : "否"));
+        panel.Children.Add(BuildInfoLine("检查视图", "不可用（WebView2 暂不支持扩展调试页）"));
+        panel.Children.Add(BuildInfoLine("服务工作进程", details.ServiceWorker ?? "无"));
+        panel.Children.Add(new Border { Height = 1, Background = new SolidColorBrush(Microsoft.UI.Colors.LightGray), Margin = new Thickness(0, 6, 0, 2) });
+        panel.Children.Add(BuildExtensionRow(extension, includeDetailsButton: false));
         var dialog = new ContentDialog
         {
             XamlRoot = PageArea.XamlRoot,
             Title = extension.Name,
-            Content = new ScrollViewer { Content = BuildExtensionRow(extension), MaxHeight = 320 },
+            Content = new ScrollViewer { Content = panel, MaxHeight = 560 },
             CloseButtonText = "关闭"
         };
         await dialog.ShowAsync();
@@ -2756,11 +3018,12 @@ public sealed partial class MainWindow : Window
         {
             var extensions = (await Browser.CoreWebView2.Profile.GetBrowserExtensionsAsync()).Where(item => !IsBuiltInExtension(item)).ToList();
             var panel = new StackPanel { Spacing = 6, MinWidth = 560 };
+            Action<CoreWebView2BrowserExtension> showDetails = null;
             if (extensions.Count == 0)
                 panel.Children.Add(new TextBlock { Text = "尚未安装扩展。可点击下方“导入 CRX…”安装；安装后会随浏览器常驻，并可从本面板固定到工具栏。", TextWrapping = TextWrapping.Wrap });
             foreach (var extension in extensions)
             {
-                panel.Children.Add(BuildExtensionRow(extension));
+                panel.Children.Add(BuildExtensionRow(extension, showDetails: item => showDetails?.Invoke(item)));
                 panel.Children.Add(new Border { Height = 1, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.LightGray), Margin = new Thickness(0, 4, 0, 4) });
             }
             var dialog = new ContentDialog
@@ -2770,6 +3033,11 @@ public sealed partial class MainWindow : Window
                 Content = new ScrollViewer { Content = panel, MaxHeight = 520 },
                 PrimaryButtonText = "导入 CRX…",
                 CloseButtonText = "关闭"
+            };
+            showDetails = item =>
+            {
+                dialog.Hide();
+                RunAfterDialogCloses(() => _ = ShowExtensionActionsAsync(item));
             };
             dialog.PrimaryButtonClick += (dialogSender, args) =>
             {

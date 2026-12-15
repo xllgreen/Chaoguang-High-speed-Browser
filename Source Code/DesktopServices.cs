@@ -7,7 +7,7 @@ namespace Edge18.Desktop;
 /// <summary>应用级常量，避免服务层与 UI 层相互依赖。</summary>
 internal static class AppInfo
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.0.1";
 }
 
 internal static class AppLog

@@ -8,8 +8,9 @@
 - 隐私政策：<https://blog.medicalstu.cn/PrivacyPolicy.html>
 - 使用条款：<https://blog.medicalstu.cn/TermsOfUse.html>
 - 问题反馈 / 功能建议：[GitHub Issues](https://github.com/xllgreen/Chaoguang-High-speed-Browser/issues) · [Gitee Issues](https://gitee.com/xll04/chaoguang-high-speed-browser/issues)
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
 
-> 当前为 **v1.0.0 预发布**阶段。GitHub / Gitee 的正式 Release 尚未发布，因此应用内“检查更新”提示“暂无公开正式版本”属于正常现象。
+> 当前稳定版本为 **v1.0.1**，已在 GitHub / Gitee 正式发布，可直接下载安装包或免安装版；应用内“检查更新”会与官方 Release 对齐。
 
 ---
 
@@ -53,7 +54,7 @@
 
 - 发布版为 **win-x64 自包含**包：已内置 .NET 8 与 Windows App Runtime，目标机器无需单独安装这两个运行时。
 - 需要 **WebView2 Runtime**：Windows 11 自带，较新的 Windows 10 通常也已内置；缺失时需按微软提示安装。
-- **安装包（推荐）**：在 Release 资产中下载 `ChaoguangBrowser-Setup-1.0.0.exe`，双击按向导安装即可（由 Inno Setup 生成，支持选择安装目录、创建开始菜单快捷方式与卸载）。安装包目前**未做代码签名**，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点击“更多信息 → 仍要运行”即可继续；若安全软件拦截，请自行核验下载来源后放行。
+- **安装包（推荐）**：在 Release 资产中下载 `ChaoguangBrowser-Setup-1.0.1.exe`，双击按向导安装即可（由 Inno Setup 生成，支持选择安装目录、创建开始菜单快捷方式与卸载）。安装包目前**未做代码签名**，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点击“更多信息 → 仍要运行”即可继续；若安全软件拦截，请自行核验下载来源后放行。
 - **免安装版**：也可下载 / 使用发布文件夹 `ChaoguangBrowser-win-x64/`，解压后直接运行其中的 `Edge18.Desktop.exe`，用户数据保存在本地（见下文“数据与隐私”），不写安装注册表、可整目录删除。
 
 ---
@@ -106,7 +107,7 @@ dotnet publish "Source Code/Edge18.Desktop.csproj" -c Release `
    ```
 
    也可双击 `Source Code/installer/ChaoguangBrowser.iss` 用 Inno Setup Compiler 打开后编译；同目录的 `build-installer.bat` 末尾有 `pause`，适合在资源管理器中双击运行，不适合非交互自动化。
-4. 成功后安装包输出到 `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<版本>.exe`（当前为 `ChaoguangBrowser-Setup-1.0.0.exe`）。版本号、`AppId`、发布者与默认安装目录等均在 `ChaoguangBrowser.iss` 中配置；**`AppId` 是 Windows 识别同一产品升级的固定标识，正式发布后不要随意更改**。
+4. 成功后安装包输出到 `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<版本>.exe`（当前为 `ChaoguangBrowser-Setup-1.0.1.exe`）。版本号、`AppId`、发布者与默认安装目录等均在 `ChaoguangBrowser.iss` 中配置；**`AppId` 是 Windows 识别同一产品升级的固定标识，正式发布后不要随意更改**。
 
 ### 工程约定
 
@@ -151,7 +152,7 @@ dotnet publish "Source Code/Edge18.Desktop.csproj" -c Release `
 
 ## 已知限制
 
-- 正式 Release 与在线更新源尚未发布；更新检查在无公开版本时会给出友好提示。
+- 更新检查对齐 GitHub / Gitee 官方 Release；若暂时无法连接更新源（网络问题或访问受限），会给出友好提示并允许手动前往仓库查看。
 - 广告 / 跟踪拦截为内置基础规则集，不支持订阅第三方过滤列表、不做页面元素隐藏，暂不提供用户自定义黑白名单。
 - 以下能力已完成编译与逻辑实现，但建议在真实环境再验证：局域网快传（手机同 Wi-Fi 与防火墙放行）、WebDAV（坚果云需应用密码且远程目录已存在）、OCR 中文语言包、容器 Cookie 隔离、页面内鼠标手势与超级拖拽。
 - Windows Hello 在未打包（unpackaged）桌面应用中可能不可用，会自动回退到主密码；“阻止所有 Cookie”为每次导航后尽力清除。
@@ -175,8 +176,9 @@ A local-first, open-source Windows desktop browser built with WinUI 3 + WebView2
 - Repositories: [GitHub](https://github.com/xllgreen/Chaoguang-High-speed-Browser) · [Gitee](https://gitee.com/xll04/chaoguang-high-speed-browser)
 - Privacy policy: <https://blog.medicalstu.cn/PrivacyPolicy.html>
 - Terms of use: <https://blog.medicalstu.cn/TermsOfUse.html>
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
 
-> Status: **v1.0.0 pre-release**. No official GitHub/Gitee Release has been published yet, so the in-app updater may report that no public release is available.
+> Status: **v1.0.1 stable**, officially released on GitHub / Gitee. Download the installer or portable build from the Release page; the in-app updater checks against the official Releases.
 
 ## Features
 
@@ -190,7 +192,7 @@ A local-first, open-source Windows desktop browser built with WinUI 3 + WebView2
 
 The release is a self-contained **win-x64** package: .NET 8 and the Windows App Runtime are bundled, but the **WebView2 Runtime** is required (included in Windows 11 and recent Windows 10).
 
-- **Installer (recommended)**: download `ChaoguangBrowser-Setup-1.0.0.exe` from the Release assets and run the wizard (generated with Inno Setup; supports choosing the install directory, Start-menu shortcuts and uninstall). The installer is currently **unsigned**, so Windows SmartScreen may warn "Windows protected your PC" on first run—click **More info → Run anyway** to continue; if security software blocks it, verify the download source before allowing it.
+- **Installer (recommended)**: download `ChaoguangBrowser-Setup-1.0.1.exe` from the Release assets and run the wizard (generated with Inno Setup; supports choosing the install directory, Start-menu shortcuts and uninstall). The installer is currently **unsigned**, so Windows SmartScreen may warn "Windows protected your PC" on first run—click **More info → Run anyway** to continue; if security software blocks it, verify the download source before allowing it.
 - **Portable**: or download/use the `ChaoguangBrowser-win-x64/` folder, extract it and run `Edge18.Desktop.exe` directly. User data is stored locally (see "Data & privacy"); nothing is written to the install registry and the folder can be deleted as a whole.
 
 ## Build from source
@@ -231,7 +233,7 @@ The published files land in `Source Code/bin/Publish/ChaoguangBrowser-win-x64/`;
    ```
 
    Alternatively, double-click `Source Code/installer/ChaoguangBrowser.iss` to open and compile it in the Inno Setup Compiler. The sibling `build-installer.bat` ends with a `pause`, so it suits double-click use, not non-interactive automation.
-4. On success the installer is written to `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<version>.exe` (currently `ChaoguangBrowser-Setup-1.0.0.exe`). The version, `AppId`, publisher and default install directory are configured in `ChaoguangBrowser.iss`; **do not change `AppId` after release**—it is the fixed identity Windows uses to recognize upgrades of the same product.
+4. On success the installer is written to `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<version>.exe` (currently `ChaoguangBrowser-Setup-1.0.1.exe`). The version, `AppId`, publisher and default install directory are configured in `ChaoguangBrowser.iss`; **do not change `AppId` after release**—it is the fixed identity Windows uses to recognize upgrades of the same product.
 
 Because `EnableDefaultItems=false`, every new `.cs`/`.xaml` file must be registered explicitly with `<Compile Include>` / `<Page Include>` in `Edge18.Desktop.csproj`. The current desktop app is a single WebView2 (Chromium) kernel; `legacy-uwp/` is the old UWP codebase kept for reference only.
 
@@ -245,7 +247,7 @@ Data is stored locally in `%LOCALAPPDATA%\ChaoguangHighSpeedBrowser` (`preferenc
 
 ## Known limitations
 
-No official Release/update feed is live yet. Ad/tracker blocking is a built-in basic rule set without third-party filter-list subscriptions, element hiding, or custom allow/block lists. LAN transfer, WebDAV, OCR language packs, container cookie isolation, and in-page gestures/super-drag are implemented at the compile/logic level and benefit from real-world verification. Windows Hello may be unavailable in unpackaged desktop apps (the app falls back to the master password), and “block all cookies” is enforced on a best-effort basis after navigation.
+Update checks are aligned with the official GitHub/Gitee Releases; if the update feed is temporarily unreachable (network issues or access restrictions), the app shows a friendly message and lets you visit the repository manually. Ad/tracker blocking is a built-in basic rule set without third-party filter-list subscriptions, element hiding, or custom allow/block lists. LAN transfer, WebDAV, OCR language packs, container cookie isolation, and in-page gestures/super-drag are implemented at the compile/logic level and benefit from real-world verification. Windows Hello may be unavailable in unpackaged desktop apps (the app falls back to the master password), and “block all cookies” is enforced on a best-effort basis after navigation.
 
 ## Author
 

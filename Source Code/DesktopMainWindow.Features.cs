@@ -1351,36 +1351,43 @@ public sealed partial class MainWindow
 
     private Button fullscreenExitButton;
     private bool isWebFullscreen;
+    private bool browserFullscreenActive;
+    private BrowserTab fullscreenTab;
 
     private void ToggleBrowserFullscreen()
     {
         try
         {
-            if (isWebFullscreen) ExitWebFullscreen(); else AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
+            if (browserFullscreenActive) ExitWebFullscreen();
+            else EnterBrowserFullscreen(null);
         }
         catch (Exception ex) { Status.Text = "全屏失败：" + ex.Message; }
+    }
+
+    private void EnterBrowserFullscreen(BrowserTab tab)
+    {
+        if (browserFullscreenActive) return;
+        browserFullscreenActive = true;
+        isWebFullscreen = tab != null;
+        fullscreenTab = tab;
+        // 隐藏标题栏、标签栏、地址/工具栏和书签栏，使 WebView2 铺满整个窗口，
+        // 视频全屏占据整个页面而不是局限在网页框内。
+        if (AppTitleBar != null) AppTitleBar.Visibility = Visibility.Collapsed;
+        if (Tabs != null) Tabs.Visibility = Visibility.Collapsed;
+        if (ToolbarPanel != null) ToolbarPanel.Visibility = Visibility.Collapsed;
+        if (FindBar != null) FindBar.Visibility = Visibility.Collapsed;
+        if (SuggestLayer != null) SuggestLayer.Visibility = Visibility.Collapsed;
+        EnsureFullscreenExitButton();
+        if (fullscreenExitButton != null) fullscreenExitButton.Visibility = Visibility.Visible;
+        AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
     }
 
     private void OnContainsFullScreenElementChanged(BrowserTab tab, CoreWebView2 core)
     {
         try
         {
-            if (core.ContainsFullScreenElement)
-            {
-                if (!isWebFullscreen)
-                {
-                    isWebFullscreen = true;
-                    // 隐藏工具栏/标签栏，仅保留网页
-                    if (Tabs != null) Tabs.Visibility = Visibility.Collapsed;
-                    // 显示退出全屏按钮
-                    EnsureFullscreenExitButton();
-                    if (fullscreenExitButton != null) fullscreenExitButton.Visibility = Visibility.Visible;
-                }
-            }
-            else
-            {
-                if (isWebFullscreen) ExitWebFullscreen();
-            }
+            if (core.ContainsFullScreenElement) EnterBrowserFullscreen(tab);
+            else if (isWebFullscreen && (fullscreenTab == null || fullscreenTab == tab)) ExitWebFullscreen();
         }
         catch (Exception ex) { Status.Text = "全屏状态更新失败：" + ex.Message; }
     }
@@ -1406,20 +1413,28 @@ public sealed partial class MainWindow
             fullscreenExitButton.Click += (_, _) => ExitWebFullscreen();
             Grid.SetRow(fullscreenExitButton, 3);
             RootGrid.Children.Add(fullscreenExitButton);
-            RootGrid.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Escape && isWebFullscreen) { e.Handled = true; ExitWebFullscreen(); } };
+            RootGrid.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Escape && browserFullscreenActive) { e.Handled = true; ExitWebFullscreen(); } };
         }
         catch { }
     }
 
     private void ExitWebFullscreen()
     {
+        if (!browserFullscreenActive) return;
         try
         {
+            var target = fullscreenTab;
+            browserFullscreenActive = false;
             isWebFullscreen = false;
-            if (Tabs != null) Tabs.Visibility = Visibility.Visible;
+            fullscreenTab = null;
+            if (AppTitleBar != null) AppTitleBar.Visibility = Visibility.Visible;
+            if (Tabs != null) Tabs.Visibility = preferences.ShowTabs ? Visibility.Visible : Visibility.Collapsed;
+            if (ToolbarPanel != null) ToolbarPanel.Visibility = Visibility.Visible;
+            if (FindBar != null) FindBar.Visibility = Visibility.Collapsed;
+            if (SuggestLayer != null) SuggestLayer.Visibility = Visibility.Collapsed;
             if (fullscreenExitButton != null) fullscreenExitButton.Visibility = Visibility.Collapsed;
-            // 通知网页退出全屏
-            var core = Browser?.CoreWebView2;
+            // 通知发起全屏的标签退出网页元素全屏
+            var core = target?.View?.CoreWebView2 ?? Browser?.CoreWebView2;
             if (core != null) _ = core.ExecuteScriptAsync("if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen();");
             AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
         }
