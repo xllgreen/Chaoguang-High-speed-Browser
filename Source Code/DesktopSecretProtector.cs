@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 /// <summary>
 /// 本机密钥保护：使用 Windows DPAPI（CryptProtectData/CryptUnprotectData）对敏感文本（WebDAV 密码、AI 密钥等）做静态加密，

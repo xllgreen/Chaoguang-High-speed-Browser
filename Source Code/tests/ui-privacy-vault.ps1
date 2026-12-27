@@ -11,41 +11,46 @@ public static class UiKeysP {
 }
 "@
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 $vaultDir = Join-Path $data 'password-vault'
 if (Test-Path $vaultDir) { Remove-Item $vaultDir -Recurse -Force -ErrorAction SilentlyContinue }
 foreach ($f in 'bookmarks.json','history.json','search-history.json','tab-session.json','closed-tabs.json','running.lock') { $p = Join-Path $data $f; if (Test-Path $p) { Remove-Item $p -Force } }
-foreach ($x in 'WebView2','Extensions') { $p = Join-Path $data $x; if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue } }
 $seed = @{ Homepage = 'https://www.baidu.com/'; SearchUrl = 'https://www.baidu.com/s?wd='; Theme = 0; ShowTabs = $true; ShowStatus = $true; ShowBookmarks = $false; FontSize = 1; AdBlockEnabled = $true; CookiePolicy = 'none'; ErrorReportUpload = $true; HelloForVault = $true; StartupMode = 'homepage'; NewTabMode = 'homepage'; WizardCompleted = $true; PinnedExtensions = @(); Shortcuts = @{}; AskDownloadLocation = $true; DownloadFolder = ''; UpdateSource = 'github'; UpdateFrequency = 'never' }
 [IO.File]::WriteAllText($prefsPath, ($seed | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
 
 $results = New-Object System.Collections.Generic.List[string]
 function Check($name, $ok, $detail) { $tag = if ($ok) { 'PASS' } else { 'FAIL' }; $results.Add("$tag : $name : $detail") }
 $AE = [Windows.Automation.AutomationElement]; $TS = [Windows.Automation.TreeScope]; $CT = [Windows.Automation.ControlType]
-function App-Windows($procId) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId); return $AE::RootElement.FindAll($TS::Children, $cond) } catch { return @() } }
 function Find-InApp($procId, $name, $type) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)), (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name))); $hit = $w.FindFirst($TS::Descendants, $c); if ($hit) { return $hit } } catch {}
-    }
+    try {
+        $c1 = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)
+        $c2 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)
+        $c3 = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
+        $c = New-Object Windows.Automation.AndCondition($c1, (New-Object Windows.Automation.AndCondition($c2, $c3)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
     return $null
 }
-function Find-Prefix($procId, $prefix, $type) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type); foreach ($el in $w.FindAll($TS::Descendants, $c)) { try { if ($el.Current.Name -like ($prefix + '*')) { return $el } } catch {} } } catch {}
-    }
+function Find-Any($procId, $name) {
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)),
+            (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
     return $null
 }
 function Invoke-El($el) { if ($el) { try { $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} } }
-function Find-Any($procId, $name) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name); $hit = $w.FindFirst($TS::Descendants, $c); if ($hit) { return $hit } } catch {}
-    }
-    return $null
-}
 function Click-Button($procId, $name) { $b = Find-InApp $procId $name $CT::Button; Invoke-El $b; return $b }
+function Open-Settings($procId) {
+    Click-Button $procId '更多与设置' | Out-Null
+    Start-Sleep -Milliseconds 600
+    Invoke-El (Find-InApp $procId '设置' $CT::MenuItem)
+    Start-Sleep -Seconds 1
+}
+function Settings-Section($procId, $title) { Click-Button $procId $title | Out-Null; Start-Sleep -Milliseconds 400 }
 function Wait-Name($procId, $name, $type, $seconds) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) { $el = Find-InApp $procId $name $type; if ($el) { return $el }; Start-Sleep -Milliseconds 500 }
@@ -63,9 +68,10 @@ Check 'window-appears' ($win -ne $null) ''
 try {
     Check 'site-info-indicator' ((Find-InApp $p.Id '站点信息' $CT::Button) -ne $null) ''
 
-    Click-Button $p.Id '设置' | Out-Null
-    Start-Sleep -Seconds 2
+    Open-Settings $p.Id
+    Settings-Section $p.Id '搜索与外观'
     Check 'settings-font-size' ((Find-InApp $p.Id '网页字体大小' $CT::ComboBox) -ne $null) ''
+    Settings-Section $p.Id '隐私与安全'
     Check 'settings-adblock-toggle' ((Find-Any $p.Id '广告 / 跟踪拦截（内置规则）') -ne $null) ''
     Check 'settings-blocked-ads-button' ((Find-InApp $p.Id '高级：你阻止的广告…' $CT::Button) -ne $null) ''
     Check 'settings-protection-report-button' ((Find-InApp $p.Id '查看保护报告' $CT::Button) -ne $null) ''
@@ -73,6 +79,7 @@ try {
     Check 'settings-web-inspector' ((Find-InApp $p.Id '打开 Web 检查器（开发者工具）' $CT::Button) -ne $null) ''
     Check 'settings-clear-browsing' ((Find-InApp $p.Id '清除浏览数据…' $CT::Button) -ne $null) ''
     Check 'settings-error-report-toggle' ((Find-Any $p.Id '自动上传错误报告到更新源 Issue') -ne $null) ''
+    Settings-Section $p.Id '密码管理器'
     Check 'settings-password-manager-button' ((Find-InApp $p.Id '打开密码管理器…' $CT::Button) -ne $null) ''
     Check 'settings-hello-toggle' ((Find-Any $p.Id '查看密码时优先使用 Windows Hello') -ne $null) ''
 
@@ -88,7 +95,6 @@ try {
 finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
     Start-Sleep -Seconds 2
-    Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if (Test-Path $vaultDir) { Remove-Item $vaultDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

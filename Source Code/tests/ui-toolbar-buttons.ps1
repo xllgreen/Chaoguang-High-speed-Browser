@@ -8,8 +8,19 @@ using System.Runtime.InteropServices;
 public static class UiKeys5 {
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, UIntPtr dwExtraInfo);
 }
 "@
+function Click-El($el) {
+    if (-not $el) { return }
+    $r = $el.Current.BoundingRectangle
+    if ($r.Width -le 0 -or $r.Height -le 0) { Invoke-El $el; return }
+    [UiKeys5]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
+    Start-Sleep -Milliseconds 80
+    [UiKeys5]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [UiKeys5]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+}
 function Press-Key([byte]$vk) {
     [UiKeys5]::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 60
@@ -17,7 +28,7 @@ function Press-Key([byte]$vk) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 $searchPath = Join-Path $data 'search-history.json'
@@ -26,7 +37,7 @@ foreach ($f in 'bookmarks.json','history.json','search-history.json','tab-sessio
     $p = Join-Path $data $f
     if (Test-Path $p) { Remove-Item $p -Force }
 }
-$seed = @{ Homepage = 'https://www.baidu.com/'; SearchUrl = 'https://www.baidu.com/s?wd='; Theme = 0; ShowTabs = $true; ShowStatus = $true; ShowBookmarks = $false; StartupMode = 'homepage'; NewTabMode = 'homepage'; WizardCompleted = $true; PinnedExtensions = @(); Shortcuts = @{} }
+$seed = @{ Homepage = 'https://www.baidu.com/'; SearchUrl = 'https://www.baidu.com/s?wd='; Theme = 0; ShowTabs = $true; ShowStatus = $true; ShowBookmarks = $false; ShowHomeButton = $true; StartupMode = 'homepage'; NewTabMode = 'homepage'; WizardCompleted = $true; PinnedExtensions = @(); Shortcuts = @{} }
 [IO.File]::WriteAllText($prefsPath, ($seed | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
 
 $results = New-Object System.Collections.Generic.List[string]
@@ -34,19 +45,25 @@ function Check($name, $ok, $detail) { $tag = if ($ok) { 'PASS' } else { 'FAIL' }
 $AE = [Windows.Automation.AutomationElement]; $TS = [Windows.Automation.TreeScope]; $CT = [Windows.Automation.ControlType]
 function App-Windows($procId) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId); return $AE::RootElement.FindAll($TS::Children, $cond) } catch { return @() } }
 function Find-InApp($procId, $name, $type) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)), (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name))); $hit = $w.FindFirst($TS::Descendants, $c); if ($hit) { return $hit } } catch {}
-    }
+    try {
+        $c1 = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)
+        $c2 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)
+        $c3 = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
+        $c = New-Object Windows.Automation.AndCondition($c1, (New-Object Windows.Automation.AndCondition($c2, $c3)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
     return $null
 }
 function Invoke-El($el) { if ($el) { try { $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} } }
 function Click-Button($procId, $name) { $b = Find-InApp $procId $name $CT::Button; Invoke-El $b; return $b }
 function AddressEdit($procId) {
-    $e = Find-InApp $procId '输入网址或搜索词（Ctrl+L）' $CT::Edit
+    $e = Find-InApp $procId '地址栏' $CT::Edit
     if ($e) { return $e }
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit); $hit = $w.FindFirst($TS::Descendants, $c); if ($hit) { return $hit } } catch {}
-    }
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)),
+            (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
     return $null
 }
 function AddressValue($procId) { $e = AddressEdit $procId; if (-not $e) { return '' }; try { return $e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { return '' } }
@@ -72,10 +89,11 @@ try {
     $query = '晁光 搜索记录测试'
     $edit = AddressEdit $p.Id
     if ($edit) {
+        Click-El $edit
+        Start-Sleep -Milliseconds 200
         $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($query)
-        $edit.SetFocus()
         Start-Sleep -Milliseconds 400
-        Press-Key 0x0D
+        Click-Button $p.Id '前往' | Out-Null
     }
     $address = Wait-Address $p.Id '*baidu.com/s*' 20
     Check 'search-navigates' ($address -like '*baidu.com/s*') ('address=' + $address)
@@ -90,29 +108,33 @@ try {
     }
     Check 'search-recorded' $recorded ('file=' + (Test-Path $searchPath))
 
-    Click-Button $p.Id '搜索记录' | Out-Null
-    Start-Sleep -Seconds 1
-    $entry = $null
-    foreach ($w in (App-Windows $p.Id)) {
-        try {
-            $c = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $query)
-            $entry = $w.FindFirst($TS::Descendants, $c)
-            if ($entry) { break }
-        } catch {}
+    # 2.0.0 起搜索记录并入地址栏建议列表，不再有独立工具栏按钮。
+    $focusEdit = AddressEdit $p.Id
+    if ($focusEdit) {
+        $focusEdit.SetFocus()
+        Start-Sleep -Milliseconds 300
+        try { $focusEdit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('') } catch {}
     }
+    Start-Sleep -Seconds 1
+    $allNamed = @($AE::RootElement.FindAll($TS::Descendants, (New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $p.Id))))
+    $entry = $null
+    foreach ($el in $allNamed) { try { if ($el.Current.Name -eq ('🔍 ' + $query)) { $entry = $el; break } } catch {} }
     Check 'search-history-menu-lists-query' ($entry -ne $null) ''
 
-    foreach ($w in (App-Windows $p.Id)) {
-        try {
-            $c = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, '清除搜索记录')
-            $clear = $w.FindFirst($TS::Descendants, $c)
-            if ($clear) { $clear.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); break }
-        } catch {}
-    }
-    Start-Sleep -Seconds 1
+    $clearHit = $false
     $cleared = $false
-    if (Test-Path $searchPath) { try { $list = Get-Content $searchPath -Raw | ConvertFrom-Json; if (@($list).Count -eq 0) { $cleared = $true } } catch { $cleared = $true } } else { $cleared = $true }
-    Check 'search-history-cleared' $cleared ''
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline -and -not $cleared) {
+        $allNamed = @($AE::RootElement.FindAll($TS::Descendants, (New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $p.Id))))
+        foreach ($el in $allNamed) {
+            try {
+                if ($el.Current.Name -eq '清除搜索记录') { Click-El $el; $clearHit = $true; break }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 400
+        if (Test-Path $searchPath) { try { $list = Get-Content $searchPath -Raw | ConvertFrom-Json; if (@($list).Count -eq 0) { $cleared = $true } } catch { $cleared = $true } } else { $cleared = $true }
+    }
+    Check 'search-history-cleared' ($clearHit -and $cleared) ('hit=' + $clearHit)
 
     Click-Button $p.Id '主页' | Out-Null
     $deadline = (Get-Date).AddSeconds(15)
@@ -133,7 +155,6 @@ try {
 finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
     Start-Sleep -Seconds 2
-    Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $data 'search-history.json') -Force -ErrorAction SilentlyContinue
 }
 

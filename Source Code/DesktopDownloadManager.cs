@@ -1,6 +1,6 @@
 ﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.Web.WebView2.Core;
+using Chaoguang.Desktop.Cef;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -9,7 +9,7 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using WinRT.Interop;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 public sealed class DesktopDownloadItem : INotifyPropertyChanged
 {
@@ -180,9 +180,9 @@ internal static class DownloadManager
         try
         {
             var op = transfer.Operation; var item = transfer.Item;
-            long bytes = Math.Max(0, op.BytesReceived);
-            item.BytesReceived = (ulong)bytes; item.TotalBytes = (ulong)Math.Max(0, op.TotalBytesToReceive);
-            if (transfer.Clock.ElapsedMilliseconds >= 400) { item.SpeedBytesPerSecond = Math.Max(0, bytes - transfer.LastBytes) / transfer.Clock.Elapsed.TotalSeconds; transfer.LastBytes = bytes; transfer.Clock.Restart(); }
+            ulong bytes = op.BytesReceived;
+            item.BytesReceived = bytes; item.TotalBytes = op.TotalBytesToReceive;
+            if (transfer.Clock.ElapsedMilliseconds >= 400) { item.SpeedBytesPerSecond = Math.Max(0, (long)bytes - transfer.LastBytes) / transfer.Clock.Elapsed.TotalSeconds; transfer.LastBytes = (long)bytes; transfer.Clock.Restart(); }
             item.IsPaused = transfer.Paused; item.CanPause = op.State == CoreWebView2DownloadState.InProgress && !transfer.Paused;
             item.Status = op.State == CoreWebView2DownloadState.Completed ? "已完成" : transfer.Cancelled ? "已取消" : transfer.Paused ? "暂停中" : op.State == CoreWebView2DownloadState.Interrupted ? "已中断：" + op.InterruptReason : "进行中";
             if (item.Status != "进行中") item.SpeedBytesPerSecond = 0;
@@ -200,7 +200,7 @@ internal static class DownloadManager
         catch (Exception ex) { Debug.WriteLine("更新下载失败：" + ex); }
     }
     public static void Pause(DesktopDownloadItem item) { if (ParallelDownloader.TryPause(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { t.Paused = true; t.Operation.Pause(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("暂停失败", ex.Message); } } }
-    public static void Resume(DesktopDownloadItem item) { if (ParallelDownloader.TryResume(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { if (!t.Operation.CanResume) { item.Status = "当前任务不可恢复"; return; } t.Paused = false; t.Clock.Restart(); t.LastBytes = t.Operation.BytesReceived; t.Operation.Resume(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("恢复失败", ex.Message); } } }
+    public static void Resume(DesktopDownloadItem item) { if (ParallelDownloader.TryResume(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { if (!t.Operation.CanResume) { item.Status = "当前任务不可恢复"; return; } t.Paused = false; t.Clock.Restart(); t.LastBytes = (long)t.Operation.BytesReceived; t.Operation.Resume(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("恢复失败", ex.Message); } } }
     public static void Cancel(DesktopDownloadItem item) { if (ParallelDownloader.TryCancel(item)) return; if (item != null && transfers.TryGetValue(item, out var t)) { try { t.Cancelled = true; t.Operation.Cancel(); Update(t); } catch (Exception ex) { _ = MainWindow.Current?.ShowMessageAsync("取消失败", ex.Message); } } }
 
     // 删除下载记录：进行中的任务先取消（原生下载 / 并行下载各走各的取消通道）；已落盘文件不会被删除。

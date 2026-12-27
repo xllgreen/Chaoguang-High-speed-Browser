@@ -1,10 +1,13 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.0.1</Version>
+    <Version>2.0.0</Version>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <UseWinUI>true</UseWinUI>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImportFrameworkWinFXTargets>true</ImportFrameworkWinFXTargets>
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <EnableMsixTooling>false</EnableMsixTooling>
     <EnableDefaultItems>false</EnableDefaultItems>
     <Nullable>disable</Nullable>
@@ -15,6 +18,11 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>favicon-set\favicon.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
   <ItemGroup>
     <ApplicationDefinition Include="DesktopApp.xaml" />
     <Page Include="DesktopMainWindow.xaml" />
@@ -32,16 +40,27 @@
     <Compile Include="DesktopContainers.cs" />
     <Compile Include="DesktopDownloadManager.cs" />
     <Compile Include="DesktopServices.cs" />
+    <Compile Include="DesktopLocalization.cs" />
+    <Compile Include="DesktopGestures.cs" />
     <Compile Include="DesktopPrivacy.cs" />
     <Compile Include="DesktopSecretProtector.cs" />
     <Compile Include="DesktopTotpAudit.cs" />
     <Compile Include="DesktopProtection.cs" />
     <Compile Include="DesktopPasswordManager.cs" />
     <Compile Include="DesktopDownloadPage.xaml.cs" />
+    <Compile Include="CefCompat\CoreTypes.cs" />
+    <Compile Include="CefCompat\CoreWebView2Shim.cs" />
+    <Compile Include="CefCompat\CefWebView.cs" />
+    <Compile Include="CefCompat\CefWinUiHost.cs" />
+    <Compile Include="CefCompat\CefExtensionEngine.cs" />
+    <Compile Include="CefCompat\CefExtensionRuntime.cs" />
+    <Compile Include="CefCompat\CefExtensionBackgroundHost.cs" />
+    <EmbeddedResource Include="CefCompat\chrome-bridge.js" />
+    <Compile Include="DesktopCefExtensionBridge.cs" />
     <Page Include="DesktopDownloadPage.xaml" />
     <None Include="app.manifest" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.250907003" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="CefSharp.WinForms.NETCore" Version="158.0.70" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
   </ItemGroup>
 

@@ -1,6 +1,6 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.Web.WebView2.Core;
+using Chaoguang.Desktop.Cef;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -8,7 +8,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // 多线程分块下载引擎：8 线程 Range 并行、暂停/继续/取消、分块落盘与合并、实时速度/进度。
 // 服务器不支持 Range 时自动回退为单线程流；普通网页下载仍由 WebView2 原生通道兜底。
@@ -425,7 +425,7 @@ public sealed partial class MainWindow
             DownloadManager.Items.Insert(0, item);
             string cookie = await ParallelDownloader.GetCookieHeaderAsync(core, url);
             _ = ParallelDownloader.RunAsync(item, url, file.Path, cookie, core?.Source, 0, DispatcherQueue);
-            ShowDownloadBubble(DownloadButton);
+            ShowDownloadSidebar();
         }
         catch (Exception ex)
         {

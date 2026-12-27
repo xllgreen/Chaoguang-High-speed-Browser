@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $AE = [Windows.Automation.AutomationElement]; $TS = [Windows.Automation.TreeScope]; $CT = [Windows.Automation.ControlType]
 function App-Windows($procId) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId); return $AE::RootElement.FindAll($TS::Children, $cond) } catch { return @() } }
 function Find-InApp($procId, $name, $type) {
@@ -17,7 +17,7 @@ $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, 
 $win = $null
 for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 500; try { $win = $AE::RootElement.FindFirst($TS::Children, $cond) } catch {}; if ($win) { break } }
 Start-Sleep -Seconds 10
-$more = Find-InApp $p.Id '更多' $CT::Button
+$more = Find-InApp $p.Id '更多与设置' $CT::Button
 if ($more) { $more.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 800 }
 $import = Find-InApp $p.Id '导入 CRX 扩展…' $CT::MenuItem
 if ($import) { $import.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }

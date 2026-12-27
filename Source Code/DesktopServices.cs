@@ -2,12 +2,13 @@ using System.Diagnostics;
 using System.Net.Http;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 /// <summary>应用级常量，避免服务层与 UI 层相互依赖。</summary>
 internal static class AppInfo
 {
-    public const string Version = "1.0.1";
+    public const string Version = "2.0.0";
+    public const string Codename = "Annual";
 }
 
 internal static class AppLog
@@ -17,16 +18,25 @@ internal static class AppLog
 
     public static string Directory => LogDir;
 
+    private static readonly object LogSync = new();
+
     public static void Write(string category, string message)
     {
-        try
+        lock (LogSync)
         {
-            System.IO.Directory.CreateDirectory(LogDir);
-            string file = Path.Combine(LogDir, DateTime.Now.ToString("yyyyMMdd") + ".log");
-            if (File.Exists(file) && new FileInfo(file).Length > 2 * 1024 * 1024) return;
-            File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + category + "] " + message + Environment.NewLine);
+            try
+            {
+                System.IO.Directory.CreateDirectory(LogDir);
+                string file = Path.Combine(LogDir, DateTime.Now.ToString("yyyyMMdd") + ".log");
+                if (File.Exists(file) && new FileInfo(file).Length > 2 * 1024 * 1024)
+                {
+                    try { File.Delete(file + ".1"); File.Move(file, file + ".1"); }
+                    catch { try { File.Delete(file); } catch { } }
+                }
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + category + "] " + message + Environment.NewLine);
+            }
+            catch { }
         }
-        catch { }
     }
 
     public static void Exception(string source, Exception ex) =>

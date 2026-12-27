@@ -25,7 +25,7 @@ function Press-CtrlKey([byte]$vk) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 $extRoot = Join-Path $data 'Extensions'
@@ -64,25 +64,55 @@ $AE = [Windows.Automation.AutomationElement]; $TS = [Windows.Automation.TreeScop
 
 function App-Windows($procId) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId); return $AE::RootElement.FindAll($TS::Children, $cond) } catch { return @() } }
 function Find-InApp($procId, $name, $type) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)), (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name))); $hit = $w.FindFirst($TS::Descendants, $c); if ($hit) { return $hit } } catch {}
-    }
+    try {
+        $c1 = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)
+        $c2 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)
+        $c3 = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
+        $c = New-Object Windows.Automation.AndCondition($c1, (New-Object Windows.Automation.AndCondition($c2, $c3)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
     return $null
 }
 function Find-InAppPrefix($procId, $namePrefix, $type) {
-    foreach ($w in (App-Windows $procId)) {
-        try { $c = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type); foreach ($el in $w.FindAll($TS::Descendants, $c)) { try { if ($el.Current.Name -like ($namePrefix + '*')) { return $el } } catch {} } } catch {}
-    }
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)),
+            (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { try { if ($el.Current.Name -like ($namePrefix + '*')) { return $el } } catch {} }
+    } catch {}
     return $null
 }
 function Find-Picker($procId) {
+    $cc = New-Object Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770')
     foreach ($w in (App-Windows $procId)) {
-        try { $cc = New-Object Windows.Automation.PropertyCondition($AE::ClassNameProperty, '#32770'); $d = $w.FindFirst($TS::Descendants, $cc); if ($d) { return $d } } catch {}
+        try { $d = $w.FindFirst($TS::Descendants, $cc); if ($d) { return $d } } catch {}
     }
+    try { return $AE::RootElement.FindFirst($TS::Descendants, $cc) } catch {}
     return $null
 }
 function Invoke-El($el) { if ($el) { try { $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} } }
 function Click-Button($procId, $name) { $b = Find-InApp $procId $name $CT::Button; Invoke-El $b; return $b }
+function Find-Enabled-Button($procId, $name) {
+    try {
+        $c1 = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)
+        $c2 = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)),
+            (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, (New-Object Windows.Automation.AndCondition($c1, $c2)))) {
+            try { if ($el.Current.IsEnabled) { return $el } } catch {}
+        }
+    } catch {}
+    return $null
+}
+function Find-Button-AutomationId($procId, [string]$automationId) {
+    try {
+        $c = New-Object Windows.Automation.AndCondition(
+            (New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId)),
+            (New-Object Windows.Automation.AndCondition(
+                (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)),
+                (New-Object Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $automationId)))))
+        return $AE::RootElement.FindFirst($TS::Descendants, $c)
+    } catch {}
+    return $null
+}
 function Start-App {
     try { Remove-Item (Join-Path $data 'running.lock') -Force -ErrorAction SilentlyContinue } catch {}
     $p = Start-Process -FilePath $exe -PassThru
@@ -94,14 +124,33 @@ function Start-App {
     return @{ Process = $p; Window = $win }
 }
 function Stop-App($app) { if ($app -and -not $app.Process.HasExited) { Stop-Process -Id $app.Process.Id -Force }; Start-Sleep -Seconds 2; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
-function AddressValue($app) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit); $edit = $app.Window.FindFirst($TS::Descendants, $cond); if (-not $edit) { return '' }; return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { return '' } }
+function New-Tab-And-Address($app) {
+    $addTab = Find-InApp $app.Process.Id '添加新标签页' $CT::Button
+    if ($addTab) { Invoke-El $addTab } else { Click-Button $app.Process.Id '更多与设置' | Out-Null }
+    $deadline = (Get-Date).AddSeconds(12)
+    $address = ''
+    while ((Get-Date) -lt $deadline) {
+        $address = AddressValue $app
+        if ($address -like '*chrome-extension://*') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    return $address
+}
+function AddressValue($app) {
+    $edit = Find-InApp $app.Process.Id '地址栏' $CT::Edit
+    if (-not $edit) {
+        try { $edit = $app.Window.FindFirst($TS::Descendants, (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit))) } catch {}
+    }
+    if (-not $edit) { return '' }
+    try { return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { return '' }
+}
 
 # ---- Phase 1: install CRX, pin to toolbar, verify persistence ----
 $app = Start-App
 Check 'window-appears' ($app.Window -ne $null) ''
 Check 'web-page-accessible' ((AddressValue $app) -like '*bing.com*') ('address=' + (AddressValue $app))
 if ($app.Window) {
-    $more = Find-InApp $app.Process.Id '更多' $CT::Button; Invoke-El $more; Start-Sleep -Milliseconds 800
+    $more = Find-InApp $app.Process.Id '更多与设置' $CT::Button; Invoke-El $more; Start-Sleep -Milliseconds 800
     $import = Find-InApp $app.Process.Id '导入 CRX 扩展…' $CT::MenuItem
     Check 'crx-import-item-present' ($import -ne $null) ''
     Invoke-El $import
@@ -137,9 +186,13 @@ if ($app.Window) {
     $install = Find-InApp $app.Process.Id '安装' $CT::Button
     Check 'install-confirm-shown' ($install -ne $null) ''
     Invoke-El $install
-    Start-Sleep -Seconds 4
-
-    Check 'install-succeeds' ((Find-InApp $app.Process.Id '扩展已安装' $CT::Text) -ne $null) ''
+    $installed = $false
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline -and -not $installed) {
+        $installed = ($null -ne (Find-InApp $app.Process.Id '扩展已安装' $CT::Text))
+        if (-not $installed) { Start-Sleep -Milliseconds 500 }
+    }
+    Check 'install-succeeds' $installed ''
     Click-Button $app.Process.Id '确定' | Out-Null
     Start-Sleep -Milliseconds 800
 
@@ -165,13 +218,14 @@ if ($app.Window) {
     Check 'pinned-button-on-toolbar' ($pinned -ne $null) ''
     $prefs = Get-Content $prefsPath -Raw | ConvertFrom-Json
     Check 'pin-persisted-to-prefs' (@($prefs.PinnedExtensions).Count -ge 1) ('pinned=' + (@($prefs.PinnedExtensions) -join ','))
-    Check 'record-has-newtab-page' (@($prefs.ExtensionRecords).Count -ge 1 -and @($prefs.ExtensionRecords)[0].NewTabPage -eq 'newtab.html') ('page=' + @($prefs.ExtensionRecords)[0].NewTabPage)
+    $testRec = @($prefs.ExtensionRecords) | Where-Object { $_.Name -eq 'Chaoguang Test Extension' } | Select-Object -First 1
+    Check 'record-has-newtab-page' ($null -ne $testRec -and $testRec.NewTabPage -eq 'newtab.html') ('page=' + $testRec.NewTabPage)
 
     # set extension page as new tab
     $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
     Invoke-El $extBtn
     Start-Sleep -Seconds 2
-    $useNewTab = Find-InApp $app.Process.Id '设为新标签页' $CT::Button
+    $useNewTab = Find-Button-AutomationId $app.Process.Id ('use-as-newtab-' + $testRec.Id)
     Check 'newtab-control-present' ($useNewTab -ne $null) ''
     Invoke-El $useNewTab
     Start-Sleep -Seconds 1
@@ -180,13 +234,7 @@ if ($app.Window) {
     Click-Button $app.Process.Id '关闭' | Out-Null
     Start-Sleep -Seconds 1
 
-    $addrEdit = Find-InApp $app.Process.Id '输入网址或搜索词（Ctrl+L）' $CT::Edit
-    if (-not $addrEdit) { $addrEdit = Find-InAppPrefix $app.Process.Id '' $CT::Edit }
-    if ($addrEdit) { try { $addrEdit.SetFocus() } catch {} }
-    Start-Sleep -Milliseconds 400
-    Press-CtrlKey 0x54
-    Start-Sleep -Seconds 4
-    $address = AddressValue $app
+    $address = New-Tab-And-Address $app
     Check 'newtab-loads-extension-page' ($address -like '*chrome-extension://*') ('address=' + $address)
 }
 Stop-App $app
@@ -202,33 +250,41 @@ if ($app.Window) {
     Invoke-El $extBtn
     Start-Sleep -Seconds 2
     Check 'extension-after-restart' ((Find-InAppPrefix $app.Process.Id 'Chaoguang Test Extension' $CT::Text) -ne $null) ''
-    Check 'newtab-setting-restored' ((Find-InApp $app.Process.Id '新标签页：使用中' $CT::Button) -ne $null) ''
+    $testNewTabBtn = Find-Button-AutomationId $app.Process.Id ('use-as-newtab-' + $testRec.Id)
+    Check 'newtab-setting-restored' ($null -ne $testNewTabBtn -and $testNewTabBtn.Current.Name -eq '新标签页：使用中') ''
     Click-Button $app.Process.Id '关闭' | Out-Null
     Start-Sleep -Seconds 1
 
-    $addrEdit = Find-InApp $app.Process.Id '输入网址或搜索词（Ctrl+L）' $CT::Edit
-    if (-not $addrEdit) { $addrEdit = Find-InAppPrefix $app.Process.Id '' $CT::Edit }
-    if ($addrEdit) { try { $addrEdit.SetFocus() } catch {} }
-    Start-Sleep -Milliseconds 400
-    Press-CtrlKey 0x54
-    Start-Sleep -Seconds 4
-    $address = AddressValue $app
+    $address = New-Tab-And-Address $app
     Check 'newtab-extension-after-restart' ($address -like '*chrome-extension://*') ('address=' + $address)
 
-    # cleanup: two-step remove
-    $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
-    Invoke-El $extBtn
-    Start-Sleep -Seconds 2
-    $remove = Find-InApp $app.Process.Id '移除' $CT::Button
+    # cleanup: two-step remove (skip disabled "内置扩展" button)
+    for ($try = 0; $try -lt 3; $try++) {
+        $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
+        Invoke-El $extBtn
+        Start-Sleep -Seconds 2
+        if ($null -ne (Find-Enabled-Button $app.Process.Id '移除')) { break }
+    }
+    $removeNames = @()
+    try {
+        $c1 = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)
+        $c2 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, (New-Object Windows.Automation.AndCondition($c1, $c2)))) {
+            try { $removeNames += ($el.Current.Name + '/' + $el.Current.IsEnabled) } catch {}
+        }
+    } catch {}
+    $remove = Find-Enabled-Button $app.Process.Id '移除'
     Invoke-El $remove
-    Start-Sleep -Milliseconds 500
-    $confirmRemove = Find-InApp $app.Process.Id '确认移除' $CT::Button
+    Start-Sleep -Milliseconds 600
+    $confirmRemove = Find-Enabled-Button $app.Process.Id '确认移除'
     Invoke-El $confirmRemove
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 3
+    $failed = (Find-InApp $app.Process.Id '移除扩展失败' $CT::Text) -ne $null
     Click-Button $app.Process.Id '关闭' | Out-Null
     Start-Sleep -Seconds 1
     $prefs = Get-Content $prefsPath -Raw | ConvertFrom-Json
-    Check 'remove-restores-homepage-newtab' ($prefs.NewTabMode -eq 'homepage' -and @($prefs.ExtensionRecords).Count -eq 0) ('mode=' + $prefs.NewTabMode + ' records=' + @($prefs.ExtensionRecords).Count)
+    $remaining = @($prefs.ExtensionRecords | Where-Object { -not $_.BuiltIn })
+    Check 'remove-restores-homepage-newtab' ($prefs.NewTabMode -eq 'homepage' -and $remaining.Count -eq 0) ('mode=' + $prefs.NewTabMode + ' remaining=' + $remaining.Count + ' failed=' + $failed + ' r=' + ($null -ne $remove) + ' c=' + ($null -ne $confirmRemove))
 }
 Stop-App $app
 Remove-Item $extRoot -Recurse -Force -ErrorAction SilentlyContinue

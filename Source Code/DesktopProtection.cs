@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 /// <summary>保护报告统计（已阻止广告/跟踪器/警告页面）。独立于 UI，便于测试。</summary>
 internal static class ProtectionStats

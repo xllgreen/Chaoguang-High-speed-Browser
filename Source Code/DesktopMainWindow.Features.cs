@@ -1,17 +1,18 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.Web.WebView2.Core;
+using Chaoguang.Desktop.Cef;
 using System.Net.Http;
 using System.Text.Json;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 public sealed partial class MainWindow
 {
     private bool suppressSuggest;
+    private int suggestHideToken;
     private static readonly HttpClient SuggestHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
     private const string NewTabHost = "cg.newtab";
 
@@ -19,10 +20,19 @@ public sealed partial class MainWindow
     {
         public string Display { get; set; }
         public string Value { get; set; }
+        public Action Action { get; set; }
+        public bool IsHeader { get; set; }
         public override string ToString() => Display;
     }
 
     // ================= 地址栏智能建议 =================
+    private void SetSuggestLayerVisibility(Visibility visibility)
+    {
+        if (SuggestLayer == null) return;
+        SuggestLayer.Visibility = visibility;
+        UpdateCefHostBounds();
+    }
+
     private async void Address_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (suppressSuggest) return;
@@ -31,8 +41,10 @@ public sealed partial class MainWindow
 
     private async Task DelayedHideSuggestionsAsync()
     {
+        int token = ++suggestHideToken;
         await Task.Delay(200);
-        try { SuggestLayer.Visibility = Visibility.Collapsed; } catch { }
+        if (token != suggestHideToken) return;
+        try { SetSuggestLayerVisibility(Visibility.Collapsed); } catch { }
     }
 
     private void PositionSuggestLayer()
@@ -52,8 +64,35 @@ public sealed partial class MainWindow
         try
         {
             string input = (Address.Text ?? "").Trim();
-            if (input.Length == 0 || !addressEditing) { SuggestLayer.Visibility = Visibility.Collapsed; return; }
+            if (!addressEditing) { SetSuggestLayerVisibility(Visibility.Collapsed); return; }
             var options = new List<SuggestOption>();
+            // 地址栏聚焦时直接展示搜索记录（取代原独立的“搜索记录”工具栏按钮）。
+            if (input.Length == 0)
+            {
+                options.Add(new SuggestOption { Display = "搜索记录", IsHeader = true });
+                foreach (var q in searchQueries.Take(12))
+                    options.Add(new SuggestOption { Display = "🔍 " + q, Value = q });
+                if (searchQueries.Count == 0)
+                    options.Add(new SuggestOption { Display = "暂无搜索记录", IsHeader = true });
+                options.Add(new SuggestOption
+                {
+                    Display = "清除搜索记录",
+                    Action = () =>
+                    {
+                        searchQueries.Clear();
+                        _ = SaveListAsync("search-history.json", searchQueries);
+                        Status.Text = "搜索记录已清除。";
+                        Address.Focus(FocusState.Programmatic);
+                        _ = RefreshSuggestionsAsync();
+                    }
+                });
+                suggestHideToken++;
+                SuggestList.ItemsSource = options;
+                SuggestList.DisplayMemberPath = "Display";
+                PositionSuggestLayer();
+                SetSuggestLayerVisibility(Visibility.Visible);
+                return;
+            }
             bool IsUrlLike = Uri.TryCreate(input, UriKind.Absolute, out var u) && (u.Scheme == "http" || u.Scheme == "https")
                 || (!input.Contains(' ') && input.Contains('.'));
 
@@ -61,7 +100,7 @@ public sealed partial class MainWindow
                 options.Add(new SuggestOption { Display = "★ " + b.Title, Value = b.Url });
             foreach (var h in history.Where(x => (x.Title ?? "").Contains(input, StringComparison.OrdinalIgnoreCase) || (x.Url ?? "").Contains(input, StringComparison.OrdinalIgnoreCase)).Take(5))
                 options.Add(new SuggestOption { Display = "↻ " + h.Title, Value = h.Url });
-            foreach (var q in searchQueries.Where(x => x.Contains(input, StringComparison.OrdinalIgnoreCase)).Take(4))
+            foreach (var q in searchQueries.Where(x => x.Contains(input, StringComparison.OrdinalIgnoreCase)).Take(8))
                 options.Add(new SuggestOption { Display = "🔍 " + q, Value = q });
 
             if (!IsUrlLike && input.Length >= 1)
@@ -85,19 +124,21 @@ public sealed partial class MainWindow
                 catch { }
             }
 
-            if (options.Count == 0) { SuggestLayer.Visibility = Visibility.Collapsed; return; }
+            if (options.Count == 0) { SetSuggestLayerVisibility(Visibility.Collapsed); return; }
+            suggestHideToken++;
             SuggestList.ItemsSource = options;
             SuggestList.DisplayMemberPath = "Display";
             PositionSuggestLayer();
-            SuggestLayer.Visibility = Visibility.Visible;
+            SetSuggestLayerVisibility(Visibility.Visible);
         }
         catch { }
     }
 
     private void Suggest_ItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is not SuggestOption opt) return;
-        SuggestLayer.Visibility = Visibility.Collapsed;
+        if (e.ClickedItem is not SuggestOption opt || opt.IsHeader) return;
+        SetSuggestLayerVisibility(Visibility.Collapsed);
+        if (opt.Action != null) { opt.Action(); return; }
         suppressSuggest = true;
         Address.Text = opt.Value;
         suppressSuggest = false;
@@ -167,6 +208,7 @@ public sealed partial class MainWindow
         }
         if (cards.Length == 0)
             cards.Append("<div class=\"empty\">浏览一些网站后，这里会显示常用站点。</div>");
+        string searchUrl = string.IsNullOrWhiteSpace(preferences.SearchUrl) ? "https://www.baidu.com/s?wd=" : preferences.SearchUrl;
         return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>新标签页 · 晁光</title><style>" +
             "body{margin:0;font-family:'Segoe UI','Microsoft YaHei',sans-serif;background:linear-gradient(135deg,#0f2027,#203a43,#2c5364);color:#fff;min-height:100vh;}" +
             ".wrap{max-width:900px;margin:0 auto;padding:70px 24px;}h1{font-weight:600;letter-spacing:1px;margin-bottom:28px;}" +
@@ -178,8 +220,13 @@ public sealed partial class MainWindow
             ".card:hover{background:rgba(255,255,255,.18);transform:translateY(-2px);}.fav{width:40px;height:40px;border-radius:10px;background:#4a90e2;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;margin-bottom:10px;}" +
             ".t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.h{font-size:12px;opacity:.65;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.empty{opacity:.7;grid-column:1/-1;text-align:center;padding:30px;}</style></head><body><div class=\"wrap\">" +
             "<h1>晁光高速浏览器</h1>" +
-            "<form action=\"https://www.baidu.com/s\" method=\"get\"><input name=\"wd\" placeholder=\"搜索或输入网址\" autofocus><button type=\"submit\">搜索</button></form>" +
-            "<div class=\"grid\">" + cards + "</div></div></body></html>";
+            "<form id=\"cg-nt-form\"><input id=\"cg-nt-q\" placeholder=\"搜索或输入网址\" autofocus><button type=\"submit\">搜索</button></form>" +
+            "<div class=\"grid\">" + cards + "</div></div><script>" +
+            "var __s=" + JsonSerializer.Serialize(searchUrl) + ";" +
+            "document.getElementById('cg-nt-form').addEventListener('submit',function(e){e.preventDefault();" +
+            "var v=document.getElementById('cg-nt-q').value.trim();if(!v)return;" +
+            "var u=/^https?:\\/\\//i.test(v)?v:(/^[\\w-]+(\\.[\\w-]+)+(?:\\/.*)?$/.test(v)?'https://'+v:__s+encodeURIComponent(v));" +
+            "location.href=u;});</script></body></html>";
     }
 
     // ================= 配置导入 =================
@@ -230,7 +277,7 @@ public sealed partial class MainWindow
     private void AddressBorder_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
     {
         var src = e.OriginalSource as Microsoft.UI.Xaml.DependencyObject;
-        if (IsVisualDescendant(src, SiteInfoButton) || IsVisualDescendant(src, Address) || IsVisualDescendant(src, ZoomChip)) return;
+        if (IsVisualDescendant(src, SiteInfoButton) || IsVisualDescendant(src, Address) || IsVisualDescendant(src, AddressGoButton) || IsVisualDescendant(src, ZoomChip)) return;
         if (Address != null)
         {
             Address.Focus(Microsoft.UI.Xaml.FocusState.Programmatic);
@@ -446,6 +493,7 @@ public sealed partial class MainWindow
     {
         var args = new List<string>();
         if (preferences.HttpsUpgrade) args.Add("--https-upgrades=1");
+        if (preferences.CookiePolicy == "thirdparty") args.Add("--block-third-party-cookies");
         if (preferences.SecureDns)
         {
             args.Add("--dns-over-https-mode=secure");
@@ -453,6 +501,12 @@ public sealed partial class MainWindow
         }
         if (ForceDarkActiveNow()) args.Add("--force-dark-mode");
         return string.Join(" ", args);
+    }
+
+    private void ApplyPageEnhancementsToAllTabs()
+    {
+        foreach (var tab in browserTabs.ToArray())
+            ApplyPageEnhancements(tab.View?.CoreWebView2);
     }
 
     private async void ApplyPageEnhancements(CoreWebView2 core)
@@ -463,7 +517,12 @@ public sealed partial class MainWindow
             string host = "";
             try { host = new Uri(core.Source).Host; } catch { }
             if (preferences.PerSiteZoom && !string.IsNullOrEmpty(host) && preferences.SiteZoom.TryGetValue(host, out double zoom) && zoom > 0)
+            {
+                zoomPercent = (int)Math.Round(zoom * 100);
                 await core.ExecuteScriptAsync("document.body.style.zoom='" + zoom.ToString(System.Globalization.CultureInfo.InvariantCulture) + "';");
+            }
+            else zoomPercent = 100;
+            UpdateZoomChipVisibility();
 
             bool dark = ForceDarkActiveNow();
             string darkScript = "(function(){var old=document.getElementById('cg-dark');if(old)old.remove();" +
@@ -707,7 +766,7 @@ public sealed partial class MainWindow
         AddAction("验证器与安全审计", "TOTP 动态码与密码库弱密码/重复密码审计", "\uE72E", () => _ = ShowTotpAuditAsync());
         AddAction("网页快照（HTML 单文件）", "保存当前页为单文件 HTML", "\uE8A5", () => _ = SavePageSnapshotAsync());
         AddAction("完整网页归档（MHTML）", "含图片样式的单文件快照，防链接失效", "\uE8A5", () => _ = SavePageMhtmlAsync());
-        AddAction("导出当前页为 PDF", "WebView2 打印为 PDF", "\uE8AD", () => _ = ExportCurrentPagePdfAsync());
+        AddAction("导出当前页为 PDF", "CEF 打印为 PDF", "\uE8AD", () => _ = ExportCurrentPagePdfAsync());
         AddAction("本地知识库问答", "基于稍后读的 AI 问答（带引用）", "\uE8F1", () => _ = ReadLaterAskAiAsync());
         AddAction("用户脚本与网址改写", "默认关闭的脚本与改写规则管理", "\uE7B8", () => _ = ShowUserscriptsAsync());
 
@@ -811,7 +870,7 @@ public sealed partial class MainWindow
         if (file == null) return;
 
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine("# 晁光浏览器 · 稍后读知识库导出");
+        sb.AppendLine("# 晁光高速浏览器 · 稍后读知识库导出");
         sb.AppendLine();
         sb.AppendLine("> 导出时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "　共 " + items.Count + " 条");
         sb.AppendLine();
@@ -1376,7 +1435,7 @@ public sealed partial class MainWindow
         if (Tabs != null) Tabs.Visibility = Visibility.Collapsed;
         if (ToolbarPanel != null) ToolbarPanel.Visibility = Visibility.Collapsed;
         if (FindBar != null) FindBar.Visibility = Visibility.Collapsed;
-        if (SuggestLayer != null) SuggestLayer.Visibility = Visibility.Collapsed;
+        if (SuggestLayer != null) SetSuggestLayerVisibility(Visibility.Collapsed);
         EnsureFullscreenExitButton();
         if (fullscreenExitButton != null) fullscreenExitButton.Visibility = Visibility.Visible;
         AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
@@ -1431,7 +1490,7 @@ public sealed partial class MainWindow
             if (Tabs != null) Tabs.Visibility = preferences.ShowTabs ? Visibility.Visible : Visibility.Collapsed;
             if (ToolbarPanel != null) ToolbarPanel.Visibility = Visibility.Visible;
             if (FindBar != null) FindBar.Visibility = Visibility.Collapsed;
-            if (SuggestLayer != null) SuggestLayer.Visibility = Visibility.Collapsed;
+            if (SuggestLayer != null) SetSuggestLayerVisibility(Visibility.Collapsed);
             if (fullscreenExitButton != null) fullscreenExitButton.Visibility = Visibility.Collapsed;
             // 通知发起全屏的标签退出网页元素全屏
             var core = target?.View?.CoreWebView2 ?? Browser?.CoreWebView2;
@@ -1633,6 +1692,7 @@ public sealed partial class MainWindow
         clear.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Render(); Status.Text = "历史记录已清除。"; };
         Render();
 
+        ShowCefView(null);
         PageArea.Children.Clear();
         PageArea.Children.Add(panel);
     }
@@ -1644,31 +1704,29 @@ public sealed partial class MainWindow
         findBar.Toggled += async (_, _) => { preferences.FindBarEnabled = findBar.IsOn; if (!findBar.IsOn) HideFindBar(); await SavePreferencesAsync(); };
 
         var httpsUp = new ToggleSwitch { Header = "HTTPS 升级（优先使用加密连接）", IsOn = preferences.HttpsUpgrade };
-        httpsUp.Toggled += async (_, _) => { preferences.HttpsUpgrade = httpsUp.IsOn; await SavePreferencesAsync(); };
+        httpsUp.Toggled += async (_, _) => { preferences.HttpsUpgrade = httpsUp.IsOn; await SavePreferencesAsync(); ShowToast("HTTPS 升级已" + (httpsUp.IsOn ? "开启" : "关闭") + "，新导航立即生效。"); };
 
         var dns = new ToggleSwitch { Header = "安全 DNS（DoH，加密域名解析）", IsOn = preferences.SecureDns };
         var dnsTemplate = new TextBox { Header = "DoH 模板地址", Text = preferences.DnsTemplate };
-        dns.Toggled += async (_, _) => { preferences.SecureDns = dns.IsOn; await SavePreferencesAsync(); };
+        dns.Toggled += async (_, _) => { preferences.SecureDns = dns.IsOn; await SavePreferencesAsync(); ShowToast("安全 DNS 设置已保存，重启浏览器后生效。"); };
         dnsTemplate.TextChanged += async (_, _) => { preferences.DnsTemplate = dnsTemplate.Text; await SavePreferencesAsync(); };
 
         var dark = new ToggleSwitch { Header = "强制所有网页使用深色", IsOn = preferences.ForceDark };
         var darkMode = new ComboBox { Header = "深色生效时间", ItemsSource = new[] { "始终", "按时间段" }, SelectedIndex = preferences.ForceDarkMode == "schedule" ? 1 : 0, HorizontalAlignment = HorizontalAlignment.Stretch };
         var darkStart = new TextBox { Header = "开始时间 (HH:mm)", Text = preferences.ForceDarkStart };
         var darkEnd = new TextBox { Header = "结束时间 (HH:mm)", Text = preferences.ForceDarkEnd };
-        dark.Toggled += async (_, _) => { preferences.ForceDark = dark.IsOn; await SavePreferencesAsync(); ApplyPageEnhancements(Browser?.CoreWebView2); };
-        darkMode.SelectionChanged += async (_, _) => { preferences.ForceDarkMode = darkMode.SelectedIndex == 1 ? "schedule" : "always"; await SavePreferencesAsync(); };
+        dark.Toggled += async (_, _) => { preferences.ForceDark = dark.IsOn; await SavePreferencesAsync(); ApplyPageEnhancementsToAllTabs(); };
+        darkMode.SelectionChanged += async (_, _) => { preferences.ForceDarkMode = darkMode.SelectedIndex == 1 ? "schedule" : "always"; await SavePreferencesAsync(); ApplyPageEnhancementsToAllTabs(); };
         darkStart.TextChanged += async (_, _) => { preferences.ForceDarkStart = darkStart.Text; await SavePreferencesAsync(); };
         darkEnd.TextChanged += async (_, _) => { preferences.ForceDarkEnd = darkEnd.Text; await SavePreferencesAsync(); };
 
-        // “关于我们”也放进设置面板：先关闭设置对话框再弹关于，避免同一 XamlRoot 上两个 ContentDialog 冲突。
-        panel.Children.Add(new TextBlock { Text = "关于", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 14, 0, 0) });
-        var aboutInSettings = new Button { Content = "关于晁光高速浏览器" };
-        aboutInSettings.Click += async (_, _) =>
+        var globalUserScripts = new ToggleSwitch { Header = "允许全局用户脚本（默认开启）", IsOn = preferences.AllowGlobalUserScripts };
+        globalUserScripts.Toggled += async (_, _) =>
         {
-            try { owner?.Hide(); } catch { }
-            await ShowAboutAsync();
+            preferences.AllowGlobalUserScripts = globalUserScripts.IsOn;
+            await SavePreferencesAsync();
+            await RegisterUserscriptsAsync(Browser?.CoreWebView2);
         };
-        panel.Children.Add(aboutInSettings);
 
         var perSiteZoom = new ToggleSwitch { Header = "按网站记住缩放比例", IsOn = preferences.PerSiteZoom };
         perSiteZoom.Toggled += async (_, _) => { preferences.PerSiteZoom = perSiteZoom.IsOn; await SavePreferencesAsync(); };
@@ -1683,6 +1741,7 @@ public sealed partial class MainWindow
         panel.Children.Add(httpsUp);
         panel.Children.Add(dns); panel.Children.Add(dnsTemplate);
         panel.Children.Add(dark); panel.Children.Add(darkMode); panel.Children.Add(darkStart); panel.Children.Add(darkEnd);
+        panel.Children.Add(globalUserScripts);
         panel.Children.Add(perSiteZoom);
         panel.Children.Add(importConfig);
         panel.Children.Add(hint);

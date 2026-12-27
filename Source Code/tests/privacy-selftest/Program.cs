@@ -1,4 +1,4 @@
-using Edge18.Desktop;
+using Chaoguang.Desktop;
 
 string tempRoot = Path.Combine(Path.GetTempPath(), "cg-privacy-selftest-" + Guid.NewGuid().ToString("N"));
 ProtectionStats.PathOverride = Path.Combine(tempRoot, "protection-stats.json");

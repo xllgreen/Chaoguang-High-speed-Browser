@@ -1,5 +1,5 @@
 ﻿; ============================================================================
-;  晁光高速浏览器 (Chaoguang High-speed Browser) · Inno Setup 安装包脚本
+;  晁光高速浏览器 (Chaoguang High Speed Browser) · Inno Setup 安装包脚本
 ;  源目录: ..\bin\Publish\ChaoguangBrowser-win-x64  (dotnet publish 自包含产物)
 ;  产物:   ..\bin\InstallerOutput\ChaoguangBrowser-Setup-<Version>.exe
 ;
@@ -15,8 +15,8 @@
 [Setup]
 AppId={{79BFA3F5-17D4-4F85-8519-E69717123DB8}
 AppName=晁光高速浏览器
-AppVersion=1.0.1
-AppVerName=晁光高速浏览器 1.0.1
+AppVersion=2.0.0
+AppVerName=晁光高速浏览器 2.0.0 (Annual)
 AppPublisher=Linwang
 AppPublisherURL=https://blog.medicalstu.cn
 AppSupportURL=https://github.com/xllgreen/Chaoguang-High-speed-Browser/issues
@@ -25,7 +25,7 @@ DefaultDirName={autopf}\ChaoguangHighSpeedBrowser
 DefaultGroupName=晁光高速浏览器
 DisableProgramGroupPage=yes
 OutputDir=..\bin\InstallerOutput
-OutputBaseFilename=ChaoguangBrowser-Setup-1.0.1
+OutputBaseFilename=ChaoguangBrowser-Setup-2.0.0
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -33,7 +33,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 WizardStyle=modern
 ShowLanguageDialog=no
-UninstallDisplayIcon={app}\Edge18.Desktop.exe
+UninstallDisplayIcon={app}\Chaoguang.Desktop.exe
 UninstallDisplayName=晁光高速浏览器
 
 [Languages]
@@ -46,9 +46,9 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 Source: "..\bin\Publish\ChaoguangBrowser-win-x64\*"; Excludes: "*.pdb"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\晁光高速浏览器"; Filename: "{app}\Edge18.Desktop.exe"
+Name: "{group}\晁光高速浏览器"; Filename: "{app}\Chaoguang.Desktop.exe"
 Name: "{group}\卸载晁光高速浏览器"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\晁光高速浏览器"; Filename: "{app}\Edge18.Desktop.exe"; Tasks: desktopicon
+Name: "{autodesktop}\晁光高速浏览器"; Filename: "{app}\Chaoguang.Desktop.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Edge18.Desktop.exe"; Description: "立即启动晁光高速浏览器"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Chaoguang.Desktop.exe"; Description: "立即启动晁光高速浏览器"; Flags: nowait postinstall skipifsilent

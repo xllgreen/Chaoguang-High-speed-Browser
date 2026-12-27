@@ -11,7 +11,7 @@ public static class UiKeys2 {
 "@
 
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
@@ -32,28 +32,38 @@ function Start-Browser {
     if ($win) { $p.Refresh(); [UiKeys2]::SetForegroundWindow([IntPtr]$p.MainWindowHandle) | Out-Null }
     return @{ Process = $p; Window = $win }
 }
-function Stop-Browser($app) { if (-not $app.Process.HasExited) { Stop-Process -Id $app.Process.Id -Force }; Start-Sleep -Seconds 2; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+function Stop-Browser($app) { if (-not $app.Process.HasExited) { Stop-Process -Id $app.Process.Id -Force }; Start-Sleep -Seconds 2 }
+function Find-InProc($app, $type, $name) {
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)),
+            (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)))
+        if ($name) { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name))) }
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
+    return $null
+}
 function AddressValue($app) {
-    $cond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
-    $edit = $app.Window.FindFirst($TS::Descendants, $cond)
+    $edit = Find-InProc $app $CT::Edit $null
     if (-not $edit) { return '' }
-    return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+    try { return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { return '' }
 }
-function Find-Button($app, $name) {
-    $c1 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
-    $c2 = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
-    return $app.Window.FindFirst($TS::Descendants, (New-Object Windows.Automation.AndCondition($c1, $c2)))
-}
+function Find-Button($app, $name) { return (Find-InProc $app $CT::Button $name) }
 function Click-Button($app, $name) { $b = Find-Button $app $name; if ($b) { $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 700 }; return $b }
+function Open-Settings($app) {
+    Click-Button $app '更多与设置' | Out-Null
+    Start-Sleep -Milliseconds 600
+    $item = Find-InProc $app $CT::MenuItem '设置'
+    if ($item) { $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Seconds 1 }
+    return $item
+}
 
 $app = Start-Browser
 Check 'window-appears' ($app.Window -ne $null) ''
 if ($app.Window) {
-    Click-Button $app '设置' | Out-Null
+    Open-Settings $app | Out-Null
     Check 'settings-opens' ((Find-Button $app '保存主页') -ne $null) ''
 
-    $editCond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
-    $edits = $app.Window.FindAll($TS::Descendants, $editCond)
+    $edits = @($AE::RootElement.FindAll($TS::Descendants, (New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)), (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit))))))
     $homeEdit = $null
     foreach ($e in $edits) { if ($e.Current.Name -like '主页地址*') { $homeEdit = $e; break } }
     if (-not $homeEdit) { foreach ($e in $edits) { if (($e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value) -eq 'https://cn.bing.com/') { $homeEdit = $e; break } } }

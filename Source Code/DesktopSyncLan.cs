@@ -11,7 +11,7 @@ using Windows.Networking.Connectivity;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // ===================== WebDAV 同步配置 =====================
 internal sealed class SyncConfig

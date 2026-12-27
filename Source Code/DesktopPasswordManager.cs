@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 public sealed class VaultEntry
 {

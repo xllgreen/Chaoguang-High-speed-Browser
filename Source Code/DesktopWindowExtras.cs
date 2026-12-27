@@ -1,13 +1,15 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.Web.WebView2.Core;
+using Microsoft.UI.Xaml.Media.Animation;
+using Chaoguang.Desktop.Cef;
 using System.Text.Json;
 using Windows.Storage;
 using Windows.System;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // ===================== 工作区 / 项目会话：按项目保存标签组 + 容器组合，一键切换 =====================
 internal sealed class WorkspaceTab
@@ -52,10 +54,13 @@ internal static class WorkspaceStore
     }
 }
 
-// 隐私窗口外观标识 + 非模态下载气泡 + 下载完成通知。
+// 隐私窗口外观标识 + 右侧滑出下载侧边栏 + 下载完成通知。
 public sealed partial class MainWindow
 {
-    private Flyout downloadFlyout;
+    private Border downloadSidebar;
+    private Border downloadSidebarDim;
+    private TranslateTransform downloadSidebarTransform;
+    private bool downloadSidebarOpen;
     private StackPanel toastLayer;
 
     // 隐私窗口：明显的紫色标题栏 + “隐私模式”徽标 + 顶部 chrome 淡紫染色 + 原生标题栏配色。
@@ -129,58 +134,141 @@ public sealed partial class MainWindow
         catch { }
     }
 
-    // 非模态下载气泡：锚定工具栏下载图标的轻量 Flyout，点击外部自动关闭，不阻挡浏览。
+    // 下载中心完整页（由侧边栏底部按钮进入）。
     private void OpenFullDownloadPage()
     {
         try
         {
-            PageArea.Children.Clear();
-            PageArea.Children.Add(new DesktopDownloadPage());
+            CloseDownloadSidebar();
             var back = new Button { Content = "← 返回浏览", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(12, 8, 0, 0) };
             back.Click += (_, _) => ShowActiveTab();
-            // 把返回按钮放在下载页顶部：下载页自身是 Page，无法直接 Children.Add；改为把下载页包一层 StackPanel。
             var wrapper = new StackPanel { Spacing = 4 };
             wrapper.Children.Add(back);
             wrapper.Children.Add(new DesktopDownloadPage());
+            ShowCefView(null);
             PageArea.Children.Clear();
             PageArea.Children.Add(wrapper);
         }
         catch (Exception ex) { Status.Text = "打开下载页失败：" + ex.Message; }
     }
 
-    private void ShowDownloadBubble(FrameworkElement anchor)
+    private static Brush ResolveThemeBrush(string key, Brush fallback) =>
+        Application.Current?.Resources?.TryGetValue(key, out var value) == true && value is Brush brush ? brush : fallback;
+
+    private void AnimateDownloadSidebar(double from, double to, Action onComplete = null)
     {
         try
         {
-            var page = new DesktopDownloadPage();
-            var host = new StackPanel { Spacing = 6, Width = 440 };
-            host.Children.Add(new TextBlock
+            var storyboard = new Storyboard();
+            var animation = new DoubleAnimation
             {
-                Text = "下载中心",
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                FontSize = 15,
-                Margin = new Thickness(6, 2, 0, 0)
-            });
-            host.Children.Add(page);
-            var openFull = new Button { Content = "打开完整下载页 →", HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 6, 0, 0) };
-            openFull.Click += (_, _) => { try { downloadFlyout?.Hide(); } catch { } OpenFullDownloadPage(); };
-            host.Children.Add(openFull);
-            if (downloadFlyout == null)
-            {
-                downloadFlyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
-            }
-            downloadFlyout.Content = host;
-            var target = DownloadButton ?? anchor ?? (Tabs as FrameworkElement);
-            if (target != null)
-            {
-                downloadFlyout.ShowAt(target, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
-            }
+                From = from,
+                To = to,
+                Duration = new Duration(TimeSpan.FromMilliseconds(220)),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(animation, downloadSidebarTransform);
+            Storyboard.SetTargetProperty(animation, "X");
+            storyboard.Children.Add(animation);
+            if (onComplete != null) storyboard.Completed += (_, _) => onComplete();
+            storyboard.Begin();
         }
-        catch (Exception ex)
-        {
-            Status.Text = "打开下载气泡失败：" + ex.Message;
-        }
+        catch { onComplete?.Invoke(); }
     }
+
+    // 下载中心：从窗口右侧滑出的侧边栏，点击遮罩或“关闭”收起，不阻挡浏览。
+    private void ShowDownloadSidebar()
+    {
+        try
+        {
+            if (downloadSidebarOpen) { CloseDownloadSidebar(); return; }
+            if (downloadSidebarDim == null)
+            {
+                downloadSidebarDim = new Border
+                {
+                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(80, 0, 0, 0)),
+                    Visibility = Visibility.Collapsed
+                };
+                Grid.SetRow(downloadSidebarDim, 3);
+                downloadSidebarDim.Tapped += (_, _) => CloseDownloadSidebar();
+                RootGrid.Children.Add(downloadSidebarDim);
+            }
+            if (downloadSidebar == null)
+            {
+                const double width = 420;
+                downloadSidebarTransform = new TranslateTransform { X = width };
+                var header = new Grid { Padding = new Thickness(14, 10, 8, 6) };
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                header.Children.Add(new TextBlock
+                {
+                    Text = "下载中心",
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    FontSize = 16,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                var close = new Button
+                {
+                    Width = 32,
+                    Height = 32,
+                    Padding = new Thickness(0),
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    Content = MenuIcon("\uE711"),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                };
+                AutomationProperties.SetName(close, "关闭下载侧边栏");
+                ToolTipService.SetToolTip(close, "关闭");
+                close.Click += (_, _) => CloseDownloadSidebar();
+                Grid.SetColumn(close, 1);
+                header.Children.Add(close);
+
+                var body = new StackPanel { Spacing = 8, Padding = new Thickness(12, 0, 12, 12) };
+                body.Children.Add(header);
+                body.Children.Add(new DesktopDownloadPage());
+                var openFull = new Button { Content = "打开完整下载页 →", HorizontalAlignment = HorizontalAlignment.Right };
+                openFull.Click += (_, _) => OpenFullDownloadPage();
+                body.Children.Add(openFull);
+
+                downloadSidebar = new Border
+                {
+                    Width = width,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    Background = ResolveThemeBrush("AcrylicBackgroundFillColorDefaultBrush", new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 38))),
+                    BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush", new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
+                    BorderThickness = new Thickness(1, 0, 0, 0),
+                    RenderTransform = downloadSidebarTransform,
+                    Visibility = Visibility.Collapsed,
+                    Child = body
+                };
+                Grid.SetRow(downloadSidebar, 3);
+                RootGrid.Children.Add(downloadSidebar);
+            }
+            downloadSidebar.Visibility = Visibility.Visible;
+            downloadSidebarDim.Visibility = Visibility.Visible;
+            downloadSidebarOpen = true;
+            AnimateDownloadSidebar(420, 0);
+        }
+        catch (Exception ex) { Status.Text = "打开下载侧边栏失败：" + ex.Message; }
+    }
+
+    private void CloseDownloadSidebar()
+    {
+        if (!downloadSidebarOpen || downloadSidebar == null) return;
+        downloadSidebarOpen = false;
+        AnimateDownloadSidebar(downloadSidebarTransform?.X ?? 0, 420, () =>
+        {
+            try
+            {
+                downloadSidebar.Visibility = Visibility.Collapsed;
+                if (downloadSidebarDim != null) downloadSidebarDim.Visibility = Visibility.Collapsed;
+            }
+            catch { }
+        });
+    }
+
+    private void ShowDownloadBubble(FrameworkElement anchor) => ShowDownloadSidebar();
 
     private void EnsureToastLayer()
     {

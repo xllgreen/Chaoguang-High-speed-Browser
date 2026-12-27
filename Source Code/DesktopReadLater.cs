@@ -3,7 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // ===================== 稍后读 + 本地全文知识库 =====================
 internal sealed class ReadLaterItem

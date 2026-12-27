@@ -1,10 +1,10 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.Web.WebView2.Core;
+using Chaoguang.Desktop.Cef;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 internal static class GesturePrefs
 {
@@ -162,14 +162,24 @@ public sealed partial class MainWindow
     }
 
     private Flyout tabHoverFlyout;
+    private int hoverPreviewToken;
 
-    private void ShowTabHoverPreview(BrowserTab tab)
+    private async void ShowTabHoverPreview(BrowserTab tab)
     {
         try
         {
             if (tab?.Item == null) return;
             HideTabHoverPreview();
+            int token = ++hoverPreviewToken;
             var panel = new StackPanel { Spacing = 4, MaxWidth = 340 };
+            var image = new Microsoft.UI.Xaml.Controls.Image
+            {
+                Height = 150,
+                Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill,
+                Visibility = Visibility.Collapsed
+            };
+            var thumb = new Border { CornerRadius = new CornerRadius(6), Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, 340, 150) }, Child = image, Visibility = Visibility.Collapsed };
+            panel.Children.Add(thumb);
             panel.Children.Add(new TextBlock
             {
                 Text = string.IsNullOrWhiteSpace(tab.Title) ? "新标签页" : tab.Title,
@@ -177,14 +187,26 @@ public sealed partial class MainWindow
                 TextWrapping = TextWrapping.Wrap
             });
             panel.Children.Add(new TextBlock { Text = tab.Url ?? "", Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap });
-            tabHoverFlyout = new Flyout { Content = panel, AllowFocusOnInteraction = false, Placement = FlyoutPlacementMode.Bottom };
-            tabHoverFlyout.ShowAt(tab.Item, new FlyoutShowOptions { Placement = FlyoutPlacementMode.Bottom });
+            var flyout = new Flyout { Content = panel, AllowFocusOnInteraction = false, Placement = FlyoutPlacementMode.Bottom };
+            tabHoverFlyout = flyout;
+            flyout.ShowAt(tab.Item, new FlyoutShowOptions { Placement = FlyoutPlacementMode.Bottom });
+
+            var core = tab.View?.CoreWebView2;
+            if (core == null) return;
+            byte[] png = await PageCapture.CaptureViewportAsync(core);
+            if (token != hoverPreviewToken || tabHoverFlyout != flyout || png == null || png.Length == 0) return;
+            var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+            using (var ms = new MemoryStream(png))
+                await bitmap.SetSourceAsync(ms.AsRandomAccessStream());
+            image.Source = bitmap;
+            thumb.Visibility = Visibility.Visible;
         }
         catch { }
     }
 
     private void HideTabHoverPreview()
     {
+        hoverPreviewToken++;
         try { tabHoverFlyout?.Hide(); } catch { }
         tabHoverFlyout = null;
     }

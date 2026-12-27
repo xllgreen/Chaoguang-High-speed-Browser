@@ -1,5 +1,5 @@
 using System.Text;
-using Edge18.Desktop;
+using Chaoguang.Desktop;
 
 // 隔离测试数据目录
 string tempRoot = Path.Combine(Path.GetTempPath(), "cg-vault-selftest-" + Guid.NewGuid().ToString("N"));

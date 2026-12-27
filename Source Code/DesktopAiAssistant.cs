@@ -1,11 +1,11 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // AI 侧边助手：自带 OpenAI 兼容接口地址/密钥/模型；可在首次向导或设置中配置，可关闭；
 // 未填写接口地址或密钥时 AiIsConfigured=false，侧边栏只提示配置，绝不发起任何网络请求。
@@ -840,7 +840,7 @@ public sealed partial class MainWindow
     {
         if (aiLayer == null || aiLayer.Visibility != Visibility.Visible) ShowAiSidebar();
 
-        Microsoft.Web.WebView2.Core.CoreWebView2 core = null;
+        Chaoguang.Desktop.Cef.CoreWebView2 core = null;
         try
         {
             var selectedItem = Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem;

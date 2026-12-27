@@ -31,7 +31,7 @@ function Press-Alt([byte]$vk) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Edge18.Desktop.exe'
+$exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.Desktop.exe'
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 $log = Join-Path $env:TEMP 'chaoguang-crash.log'
@@ -78,11 +78,22 @@ function Start-Browser([string]$idleSeconds) {
 function Stop-Browser($app) {
     if (-not $app.Process.HasExited) { Stop-Process -Id $app.Process.Id -Force }
     Start-Sleep -Seconds 2
-    Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+function Find-InProc($app, $type, $name) {
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)),
+            (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $type)))
+        if ($name) { $c = New-Object Windows.Automation.AndCondition($c, (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name))) }
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
+    return $null
 }
 function TabElements($app) {
-    $cond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TabItem)
-    return $app.Window.FindAll($TS::Descendants, $cond)
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)),
+            (New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TabItem)))
+        return @($AE::RootElement.FindAll($TS::Descendants, $c))
+    } catch { return @() }
 }
 function TabNames($app) {
     $out = @()
@@ -90,29 +101,34 @@ function TabNames($app) {
     return $out
 }
 function AddressValue($app) {
-    $cond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
-    $edit = $app.Window.FindFirst($TS::Descendants, $cond)
+    $edit = Find-InProc $app $CT::Edit $null
     if (-not $edit) { return '' }
-    return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+    try { return $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { return '' }
 }
 function Focus-Address($app) {
-    $cond = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)
-    $edit = $app.Window.FindFirst($TS::Descendants, $cond)
+    $edit = Find-InProc $app $CT::Edit $null
     if ($edit) { $edit.SetFocus(); Start-Sleep -Milliseconds 400 }
 }
-function Find-Button($app, $name) {
-    $c1 = New-Object Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
-    $c2 = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
-    return $app.Window.FindFirst($TS::Descendants, (New-Object Windows.Automation.AndCondition($c1, $c2)))
-}
+function Find-Button($app, $name) { return (Find-InProc $app $CT::Button $name) }
 function Find-Element($app, $name) {
-    $cond = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)
-    return $app.Window.FindFirst($TS::Descendants, $cond)
+    try {
+        $c = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $app.Process.Id)),
+            (New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $name)))
+        foreach ($el in $AE::RootElement.FindAll($TS::Descendants, $c)) { return $el }
+    } catch {}
+    return $null
 }
 function Click-Button($app, $name) {
     $button = Find-Button $app $name
     if ($button) { $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 600 }
     return $button
+}
+function Open-Settings($app) {
+    Click-Button $app '更多与设置' | Out-Null
+    Start-Sleep -Milliseconds 600
+    $item = Find-InProc $app $CT::MenuItem '设置'
+    if ($item) { $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Seconds 1; return $item }
+    return $null
 }
 
 # ---- Phase 0: first-run wizard ----
@@ -142,15 +158,17 @@ if ($prefs) { $prefs.ShowBookmarks = $true; Write-Prefs $prefs; Stop-Browser $ap
 $address = AddressValue $app
 Check 'startup-loads-homepage' ($address -like '*baidu.com*') ('address=' + $address)
 Check 'single-tab-start' ((TabElements $app).Count -eq 1) ('tabs=' + ((TabNames $app) -join ' | '))
-Check 'toolbar-home-button' ((Find-Button $app '主页') -ne $null) ''
-Check 'toolbar-search-history-button' ((Find-Button $app '搜索记录') -ne $null) ''
+Check 'toolbar-home-button-hidden-by-default' ((Find-Button $app '主页') -eq $null) ''
+Check 'toolbar-search-history-merged-into-address' ((Find-Button $app '搜索记录') -eq $null) ''
+Check 'toolbar-more-button' ((Find-Button $app '更多与设置') -ne $null) ''
 Check 'toolbar-download-button' ((Find-Button $app '下载') -ne $null) ''
 Check 'bookmark-bar-visible' ((Find-Button $app 'W3C') -ne $null -and (Find-Button $app 'Bing') -ne $null) ''
 
 $w3c = Find-Button $app 'W3C'
 $before = (TabElements $app).Count
 $w3c.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-Start-Sleep -Seconds 9
+$deadline = (Get-Date).AddSeconds(20)
+while ((Get-Date) -lt $deadline -and (AddressValue $app) -notlike '*w3.org*') { Start-Sleep -Milliseconds 500 }
 $address = AddressValue $app
 Check 'bookmark-opens-new-tab' (($address -like '*w3.org*') -and ((TabElements $app).Count -eq $before + 1)) ('address=' + $address + ' tabs=' + (TabElements $app).Count)
 
@@ -222,18 +240,19 @@ if ($app.Window) {
     $after = (TabElements $app).Count
     Check 'custom-alt-n-opens-tab' ($after -eq $before + 1) ('tabs ' + $before + ' -> ' + $after)
 
-    Click-Button $app '设置' | Out-Null
-    $settingsOpen = (Find-Button $app '自定义键盘快捷键…') -ne $null
+    Open-Settings $app | Out-Null
+    $settingsOpen = (Find-Element $app '主页地址（启动、新标签页使用）') -ne $null
     Check 'settings-dialog-opens' $settingsOpen ''
     Check 'settings-has-homepage-field' ((Find-Element $app '主页地址（启动、新标签页使用）') -ne $null) ''
+    Click-Button $app '快捷键与下载' | Out-Null
     Check 'settings-has-wizard-button' ((Find-Button $app '重新运行首次设置向导…') -ne $null) ''
     Click-Button $app '自定义键盘快捷键…' | Out-Null
     Start-Sleep -Milliseconds 1000
     Check 'shortcuts-dialog-from-settings' ((Find-Button $app '全部恢复默认') -ne $null) ''
     Click-Button $app '关闭' | Out-Null
     Start-Sleep -Milliseconds 800
-    Click-Button $app '设置' | Out-Null
-    Start-Sleep -Milliseconds 800
+    Open-Settings $app | Out-Null
+    Click-Button $app '快捷键与下载' | Out-Null
     Click-Button $app '重新运行首次设置向导…' | Out-Null
     Start-Sleep -Seconds 2
     Check 'wizard-reruns-from-settings' ((Find-Button $app '跳过') -ne $null) ''
@@ -259,10 +278,6 @@ foreach ($f in 'bookmarks.json','tab-session.json','closed-tabs.json') {
     $path = Join-Path $data $f
     if (Test-Path $path) { Remove-Item $path -Force }
 }
-Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $data 'WebView2') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $data 'Extensions') -Recurse -Force -ErrorAction SilentlyContinue
-
 $crash = if (Test-Path $log) { (Get-Content $log -Raw) } else { '' }
 Check 'no-crash-log' ($crash.Trim().Length -eq 0) ($crash.Substring(0, [Math]::Min(300, $crash.Length)))
 

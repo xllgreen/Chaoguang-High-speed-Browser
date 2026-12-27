@@ -4,7 +4,7 @@ using System.Diagnostics;
 using Windows.Storage;
 using Windows.System;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 public sealed partial class DesktopDownloadPage : Page
 {

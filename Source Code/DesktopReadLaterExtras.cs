@@ -8,7 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // ===================== 稍后读：网页快照、PDF 导出、本地知识库问答 =====================
 public sealed partial class MainWindow

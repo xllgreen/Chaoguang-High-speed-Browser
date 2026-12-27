@@ -1,7 +1,7 @@
 ﻿using Microsoft.UI.Xaml;
 using System.Text;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 public partial class App : Application
 {
@@ -10,6 +10,8 @@ public partial class App : Application
 
     public App()
     {
+        try { System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2); } catch { }
+        AppLanguage.LoadFromPreferences();
         InitializeComponent();
         UnhandledException += (_, e) => LogException("Application.UnhandledException", e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => LogException("AppDomain.UnhandledException", e.ExceptionObject as Exception);

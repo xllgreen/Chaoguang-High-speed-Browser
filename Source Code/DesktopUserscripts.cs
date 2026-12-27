@@ -1,6 +1,6 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.Web.WebView2.Core;
+using Chaoguang.Desktop.Cef;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -8,7 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 // ===================== 用户脚本 / 网址改写（默认关闭，可审计） =====================
 internal sealed class Userscript
@@ -103,6 +103,7 @@ public sealed partial class MainWindow
                 __cgUserRegIds.Remove(core);
             }
             var ids = new System.Collections.Generic.List<string>();
+            if (MainWindow.Current != null && !MainWindow.Current.AllowGlobalUserScripts) return;
             var scripts = UserscriptStore.LoadScripts().Where(x => x.Enabled).ToList();
             foreach (var s in scripts)
             {

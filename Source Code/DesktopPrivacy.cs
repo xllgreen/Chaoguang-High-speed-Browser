@@ -1,8 +1,8 @@
-using System.Net.Http;
+﻿using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 
-namespace Edge18.Desktop;
+namespace Chaoguang.Desktop;
 
 /// <summary>内置广告/跟踪器拦截器（基于 WebView2 资源请求过滤，非第三方扩展）。</summary>
 internal static class AdBlocker
@@ -13,13 +13,13 @@ internal static class AdBlocker
     public static List<string> UserExceptions { get; set; } = new();
 
     // 记录每个 CoreWebView2 上一次注册的元素隐藏引导脚本 ID，以便规则/放行名单变化时先移除旧脚本再注册最新的。
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Microsoft.Web.WebView2.Core.CoreWebView2, string> hidingScriptIds = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Chaoguang.Desktop.Cef.CoreWebView2, string> hidingScriptIds = new();
 
     /// <summary>
     /// 为某个 CoreWebView2 注册（或用最新规则重新注册）元素隐藏引导脚本。
     /// AddScriptToExecuteOnDocumentCreatedAsync 只对后续新文档生效；如需立即作用于当前文档，调用方应再 ExecuteScriptAsync(BuildHidingBootstrap())。
     /// </summary>
-    public static async Task RegisterHidingScriptAsync(Microsoft.Web.WebView2.Core.CoreWebView2 core)
+    public static async Task RegisterHidingScriptAsync(Chaoguang.Desktop.Cef.CoreWebView2 core)
     {
         if (core == null) return;
         try
@@ -86,6 +86,17 @@ internal static class AdBlocker
         lock (Gate) Recent.Clear();
     }
 
+    /// <summary>仅判断主机是否属于已知跟踪器，供 DNR 拦截统计复用。</summary>
+    public static bool IsTracker(Uri uri)
+    {
+        if (uri == null) return false;
+        string host = uri.Host ?? "";
+        foreach (var t in TrackerHosts)
+            if (host.Equals(t, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + t, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
     /// <summary>判断请求是否应被拦截；命中时返回 true 并区分广告/跟踪器。</summary>
     public static bool ShouldBlock(Uri uri, out bool tracker)
     {
@@ -96,11 +107,8 @@ internal static class AdBlocker
         string lower = (uri.AbsoluteUri ?? "").ToLowerInvariant();
         // 用户自定义例外（@@）优先于内置拦截，显式放行。
         try { if (CustomExceptionMatches(host, lower)) return false; } catch { }
-        foreach (var t in TrackerHosts)
-        {
-            if (host.Equals(t, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + t, StringComparison.OrdinalIgnoreCase))
-            { tracker = true; return true; }
-        }
+        tracker = IsTracker(uri);
+        if (tracker) return true;
         foreach (var h in AdHosts)
         {
             if (host.Equals(h, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + h, StringComparison.OrdinalIgnoreCase))
