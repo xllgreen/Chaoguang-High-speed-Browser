@@ -22,7 +22,8 @@ public sealed class CefWebView : Control
             chromium = new ChromiumWebBrowser("about:blank", context)
             {
                 Dock = DockStyle.Fill,
-                BackColor = System.Drawing.Color.White
+                BackColor = System.Drawing.Color.White,
+                KeyboardHandler = new BrowserAcceleratorHandler()
             };
             Controls.Add(chromium);
             CoreWebView2 = new CoreWebView2(chromium, Environment);
@@ -38,5 +39,24 @@ public sealed class CefWebView : Control
         try { chromium?.Dispose(); } catch { }
         chromium = null;
         CoreWebView2 = null;
+    }
+
+    // 网页 HWND 拥有键盘焦点时 WinUI 的 KeyDown 不会触发；在 CEF 收到按键前转发浏览器级快捷键。
+    private sealed class BrowserAcceleratorHandler : IKeyboardHandler
+    {
+        public bool OnPreKeyEvent(IWebBrowser chromiumWebBrowser, IBrowser browser, KeyType type, int key,
+            int nativeKeyCode, CefEventFlags modifiers, bool isSystemKey, ref bool isKeyboardShortcut)
+        {
+            if (type != KeyType.KeyDown && type != KeyType.RawKeyDown) return false;
+            bool ctrl = modifiers.HasFlag(CefEventFlags.ControlDown);
+            bool shift = modifiers.HasFlag(CefEventFlags.ShiftDown);
+            bool alt = modifiers.HasFlag(CefEventFlags.AltDown);
+            if (!ctrl && !alt) return false;
+            var main = MainWindow.Current;
+            return main != null && main.TryInvokeBrowserAccelerator(key, ctrl, shift, alt);
+        }
+
+        public bool OnKeyEvent(IWebBrowser chromiumWebBrowser, IBrowser browser, KeyType type, int key,
+            int nativeKeyCode, CefEventFlags modifiers, bool isSystemKey) => false;
     }
 }

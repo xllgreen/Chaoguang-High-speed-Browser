@@ -5,12 +5,37 @@
   window.__cgExtBridges = window.__cgExtBridges || {};
   window.__cgExtReceivers = window.__cgExtReceivers || {};
 
+  // 内置用户脚本中 Bilibili / YouTube SponsorBlock 共用 window.SBLogs 全局名，
+  // 后加载者会用只有 debug/warn 的对象覆盖 lifecycle/lifecycleSummary，
+  // 导致 pageReady/ready、pageReady/state 生命周期日志抛出 TypeError。
+  // 统一补齐必需字段，保持两个用户脚本的日志结构兼容。
+  (function () {
+    if (typeof window === 'undefined') return;
+    var state = window.SBLogs;
+    if (!state || typeof state !== 'object') state = { debug: [], warn: [], lifecycle: [], lifecycleSummary: {} };
+    try {
+      Object.defineProperty(window, 'SBLogs', {
+        configurable: true, enumerable: true,
+        get: function () { return state; },
+        set: function (v) {
+          if (!v || typeof v !== 'object') return;
+          if (!Array.isArray(v.debug)) v.debug = [];
+          if (!Array.isArray(v.warn)) v.warn = [];
+          if (!Array.isArray(v.lifecycle)) v.lifecycle = [];
+          if (!v.lifecycleSummary || typeof v.lifecycleSummary !== 'object') v.lifecycleSummary = {};
+          state = v;
+        }
+      });
+    } catch (e) {}
+  })();
+
   window.__cgBridgeFactory = function (__id, __mode, __mv, __manifestJson, __virtualOrigin) {
     if (window.__cgExtBridges[__id]) return window.__cgExtBridges[__id];
     var __manifest;
     try { __manifest = JSON.parse(__manifestJson); } catch (e) { __manifest = {}; }
     var __seq = 0, __portSeq = 0, __pending = {}, __ports = {};
     var __sender = Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
+    var __bridgeCreatedAt = Date.now();
     var __msgListeners = [], __installListeners = [], __alarmListeners = [], __webRequestListeners = [];
     var __contextMenuListeners = [], __actionListeners = [], __notificationListeners = [];
     var __portListeners = [], __storageListeners = [], __dnrListeners = [], __webNavListeners = [];
@@ -25,7 +50,7 @@
     var __bridgeBase = location.protocol === 'http:' || location.protocol === 'https:'
       ? (location.pathname.indexOf('/__cg_ext/') === 0 ? location.origin + '/__cg_ext' : location.origin)
       : __extOrigin;
-    var __bridgeUrl = __bridgeBase + '/__cg_msg?extId=' + encodeURIComponent(__id) + '&ctx=' + encodeURIComponent(__sender);
+    var __bridgeUrl = __bridgeBase + '/__cg_msg?extId=' + encodeURIComponent(__id) + '&ctx=' + encodeURIComponent(__sender) + '&mode=' + encodeURIComponent(__mode);
 
     var __outQueue = [];
     var __outTimer = 0;
@@ -88,7 +113,21 @@
       if (t && typeof t === 'object') return t;
       return { id: 0, index: 0, url: location.href, title: document.title || '', active: true, pinned: false };
     }
-    function __addListener(arr, fn) { if (typeof fn === 'function' && arr.indexOf(fn) < 0) arr.push(fn); }
+    var __deferredExtMsgs = [];
+    function __flushDeferredExtMsgs() {
+      if (!__msgListeners.length || !__deferredExtMsgs.length) return;
+      var pending = __deferredExtMsgs.splice(0);
+      pending.forEach(function (entry) {
+        clearTimeout(entry.timer);
+        __deliverList([entry.raw]);
+      });
+    }
+    function __addListener(arr, fn) {
+      if (typeof fn === 'function' && arr.indexOf(fn) < 0) {
+        arr.push(fn);
+        if (arr === __msgListeners) __flushDeferredExtMsgs();
+      }
+    }
     function __removeListener(arr, fn) { var i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); }
     function __hasListener(arr, fn) { return arr.indexOf(fn) >= 0; }
     function __fire(arr, args) {
@@ -106,7 +145,7 @@
       var m;
       try { m = (typeof raw === 'string') ? JSON.parse(raw) : raw; } catch (e) { return; }
       if (!m || m.extId !== __id) return;
-      if (m.sender && m.sender === __sender && m.t !== 'ext-reply') return;
+      if (m.sender && m.sender === __sender && m.t !== 'ext-reply' && m.t !== 'ext-msg-reply') return;
       if (m.seq && __pending[m.seq]) {
         var pcb = __pending[m.seq];
         delete __pending[m.seq];
@@ -139,7 +178,22 @@
               }
             } catch (e) {}
           });
-          if (!responded && !asyncListener && m.needReply) __post({ t: 'ext-msg-reply', to: m.fromSeq, data: undefined });
+          if (!responded && !asyncListener && m.needReply) {
+            // 后台 3.99 MB 的 background.js 按模块逐步注册 onMessage 监听器：
+            // 即使已有部分监听器，设置读取处理器也可能尚未注册。启动窗口内定时重投，
+            // 避免内容脚本收到 undefined/null 空回复而报 settings-read-failed / 卡牌初始化失败。
+            var retry = Number(m.__cgRetry || 0);
+            if (__mode === 'background' && Date.now() - __bridgeCreatedAt < 12000 && retry < 4 && __deferredExtMsgs.length < 128) {
+              var retryRaw = JSON.stringify(Object.assign({}, m, { __cgRetry: retry + 1 }));
+              var entry = { raw: retryRaw, timer: 0 };
+              entry.timer = setTimeout(function () {
+                var idx = __deferredExtMsgs.indexOf(entry);
+                if (idx >= 0) __deferredExtMsgs.splice(idx, 1);
+                __deliverList([entry.raw]);
+              }, 900);
+              __deferredExtMsgs.push(entry);
+            } else __post({ t: 'ext-msg-reply', to: m.fromSeq, data: undefined });
+          }
           break;
         }
         case 'ext-msg-reply': {
@@ -224,7 +278,13 @@
       return port;
     }
 
-    function __getURL(p) { return __extOrigin + '/' + String(p || '').replace(/^\/+/, ''); }
+    function __getURL(p) {
+      var rel = String(p || '').replace(/^\/+/, '');
+      // 宿主 http/https 页面使用同源 __cg_asset 端点，避免跨源虚拟源请求触发 LocalNetwork 权限弹窗与 CORS。
+      if ((location.protocol === 'http:' || location.protocol === 'https:') && location.pathname.indexOf('/__cg_ext/') !== 0)
+        return location.origin + '/__cg_asset?extId=' + encodeURIComponent(__id) + '&p=' + encodeURIComponent(rel);
+      return __extOrigin + '/' + rel;
+    }
     function __storage(area, op, payload, cb) {
       return __request({ t: 'ext-storage', area: area, op: op, payload: payload },
         function (m) { if (cb) cb(m && m.data); }, {}).then(function (m) { return m && m.data; });

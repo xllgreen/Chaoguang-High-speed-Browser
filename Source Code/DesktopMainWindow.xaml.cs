@@ -306,22 +306,9 @@ public sealed partial class MainWindow : Window
         Title = isPrivate ? "晁光高速浏览器 Chaoguang High Speed Browser（隐私窗口）" : "晁光高速浏览器 Chaoguang High Speed Browser";
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
+        ApplyOpaqueTitleBarChrome();
         ApplyPrivateModeChrome();
         DownloadManager.DownloadFinished += OnDownloadFinished;
-        try
-        {
-            if (MicaController.IsSupported())
-            {
-                SystemBackdrop = new MicaBackdrop();
-                RootGrid.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            }
-            else if (DesktopAcrylicController.IsSupported())
-            {
-                SystemBackdrop = new DesktopAcrylicBackdrop();
-                RootGrid.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            }
-        }
-        catch (Exception ex) { Trace("背景材质不可用：" + ex.Message); }
         Current = this;
         Address.Loaded += Address_Loaded;
         Address.TextChanged += Address_TextChanged;
@@ -344,7 +331,7 @@ public sealed partial class MainWindow : Window
             CefExtensionRuntime.StopBackgrounds();
             if (privateMode) { try { Directory.Delete(WebViewProfilePath, true); } catch { } }
         };
-        var hibernationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Math.Clamp(HibernationIdle.TotalSeconds / 2, 2, 60)) };
+        var hibernationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Math.Clamp(HibernationIdle.TotalSeconds / 10, 5, 30)) };
         hibernationTimer.Tick += (_, _) => HibernateIdleTabs();
         hibernationTimer.Start();
     }
@@ -528,7 +515,13 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             AppLog.Write("UPDATE", "检查更新失败：" + ex.Message);
-            if (manual) await ShowMessageAsync("检查更新", "暂时无法连接" + (preferences.UpdateSource == "gitee" ? "Gitee" : "GitHub") + " 更新源（可能是网络问题、访问过于频繁被限流，或该仓库暂无公开 Release）。\n当前版本 v" + AppVersion + "。");
+            string sourceName = preferences.UpdateSource switch
+            {
+                "gitee" => "Gitee",
+                "gitcode" => "GitCode",
+                _ => "GitHub"
+            };
+            if (manual) await ShowMessageAsync("检查更新", "暂时无法连接" + sourceName + " 更新源（可能是网络问题、访问过于频繁被限流，或该仓库暂无公开 Release）。\n当前版本 v" + AppVersion + "。");
         }
     }
 
@@ -705,8 +698,10 @@ public sealed partial class MainWindow : Window
         root.Children.Add(AboutSection("代码仓库"));
         root.Children.Add(AboutLink("GitHub：xllgreen/Chaoguang-High-speed-Browser", "https://github.com/xllgreen/Chaoguang-High-speed-Browser"));
         root.Children.Add(AboutLink("Gitee：xll04/chaoguang-high-speed-browser", "https://gitee.com/xll04/chaoguang-high-speed-browser"));
+        root.Children.Add(AboutLink("GitCode：XLL111/Chaoguang-High-speed-Browser", "https://gitcode.com/XLL111/Chaoguang-High-speed-Browser/releases"));
         root.Children.Add(AboutSection("特别支持"));
         root.Children.Add(AboutLink("Qoder — qoder.com", "https://qoder.com"));
+        root.Children.Add(AboutLink("CodeBuddy — codebuddy.ai", "https://www.codebuddy.ai/"));
         root.Children.Add(AboutLink("华为开发者中心 — developer.huawei.com", "https://developer.huawei.com"));
         root.Children.Add(AboutLink("Microsoft Visual Studio — visualstudio.microsoft.com", "https://visualstudio.microsoft.com"));
         root.Children.Add(AboutSection("开源协议"));
@@ -816,7 +811,7 @@ public sealed partial class MainWindow : Window
         if (preferences.DownloadFolder == null) preferences.DownloadFolder = "";
         if (preferences.FontSize < 0 || preferences.FontSize > 3) preferences.FontSize = 1;
         if (preferences.CookiePolicy != "all" && preferences.CookiePolicy != "thirdparty") preferences.CookiePolicy = "none";
-        if (preferences.UpdateSource != "github" && preferences.UpdateSource != "gitee") preferences.UpdateSource = "github";
+        if (preferences.UpdateSource != "github" && preferences.UpdateSource != "gitee" && preferences.UpdateSource != "gitcode") preferences.UpdateSource = "github";
         string[] frequencies = { "startup", "daily", "monthly", "quarterly", "never" };
         if (Array.IndexOf(frequencies, preferences.UpdateFrequency) < 0) preferences.UpdateFrequency = "monthly";
     }
@@ -1039,6 +1034,22 @@ public sealed partial class MainWindow : Window
 
     private static bool IsKeyDown(Windows.System.VirtualKey key) =>
         Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+    /// <summary>CEF 网页 HWND 拥有键盘焦点时，由 CEF 键盘处理器转发浏览器级快捷键到主窗口。</summary>
+    internal bool TryInvokeBrowserAccelerator(int key, bool ctrl, bool shift, bool alt)
+    {
+        if (!ctrl && !alt) return false;
+        foreach (var action in ShortcutActions)
+        {
+            var def = GetShortcut(action.Id);
+            if (def.Key == key && def.Ctrl == ctrl && def.Shift == shift && def.Alt == alt)
+            {
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () => InvokeShortcut(action.Id));
+                return true;
+            }
+        }
+        return false;
+    }
 
     private void InvokeShortcut(string id)
     {
@@ -1284,8 +1295,6 @@ public sealed partial class MainWindow : Window
         var us = new MenuFlyoutItem { Text = "用户脚本与网址改写…" }; us.Click += (_, _) => _ = ShowUserscriptsAsync();
         extras.Items.Add(snap); extras.Items.Add(pdf); extras.Items.Add(qa); extras.Items.Add(us);
         menu.Items.Add(extras);
-        menu.Items.Add(new MenuFlyoutSeparator());
-        Add("关于我们", "\uE946", (_, _) => _ = ShowAboutAsync());
         if (browserTabs.Count > 1)
         {
             menu.Items.Add(new MenuFlyoutSeparator());
@@ -1525,7 +1534,11 @@ public sealed partial class MainWindow : Window
         tab.Item.ContextFlyout = BuildTabMenu(tab);
         browserTabs.Add(tab);
         Tabs.TabItems.Add(tab.Item);
-        if (select) Tabs.SelectedItem = tab.Item;
+        if (select)
+        {
+            Tabs.SelectedItem = tab.Item;
+            if (!string.IsNullOrWhiteSpace(url) && url != "about:blank") Address.Text = url;
+        }
         ApplyTabAutomation();
         if (environment != null) _ = InitializeTabAsync(tab);
         SaveSession();
@@ -1540,13 +1553,11 @@ public sealed partial class MainWindow : Window
             tab.Hibernated = false;
             tab.LastActiveUtc = DateTime.UtcNow;
             var core = tab.View.CoreWebView2;
-            if (!privateMode && !extensionBarSeeded)
-            {
-                extensionBarSeeded = true;
-                await EnsureBuiltInExtensionAsync(core);
-                await RefreshExtensionUiAsync(core);
-            }
-            core.SourceChanged += (_, _) => { tab.Url = core.Source; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item && !addressEditing) Address.Text = tab.Url; SaveSession(); };
+            // 先订阅导航事件，再进行可能 await 的扩展初始化，避免初始页面导航在订阅前完成而漏掉地址栏同步。
+            // WinUI 启动时会把初始焦点落在地址栏，addressEditing 因此为 true；
+            // 若此时把刷新条件完全交给 !addressEditing，启动主页导航完成后地址栏会一直停留在 about:blank。
+            // 仅在用户确实编辑过地址（非空白/非 about:blank）时才保留其输入。
+            core.SourceChanged += (_, _) => { tab.Url = core.Source; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item && (!addressEditing || string.IsNullOrEmpty(Address.Text) || Address.Text == "about:blank")) Address.Text = tab.Url; SaveSession(); };
             core.DocumentTitleChanged += (_, _) => { Trace("title event tab=" + tab.Id.Substring(0, 6) + " title=" + core.DocumentTitle); tab.Title = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "加载中" : core.DocumentTitle; tab.Item.Header = (core.IsMuted ? "🔇 " : "") + tab.Title; UpdateTabAutomation(tab); SaveSession(); };
             core.NavigationCompleted += (_, args) => { tab.LastActiveUtc = DateTime.UtcNow; if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) { Address.Text = core.Source; Status.Text = args.IsSuccess ? string.Empty : "页面加载失败" + (string.IsNullOrWhiteSpace(args.WebErrorStatus) ? "。" : "：" + args.WebErrorStatus); UpdateSiteInfo(core.Source); } if (args.IsSuccess) AddHistory(core.DocumentTitle, core.Source); tab.Item.Header = (core.IsMuted ? "🔇 " : "") + (tab.Title ?? "加载中"); var pendingAccess = ApplyAllExtensionSiteAccessAsync(); SaveSession(); };
             core.NavigationStarting += (_, _) => { if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item) Status.Text = "正在加载…"; };
@@ -1567,7 +1578,17 @@ public sealed partial class MainWindow : Window
             WirePageFeatures(tab, core);
             core.ServerCertificateErrorDetected += (_, args) => { args.Action = CoreWebView2ServerCertificateErrorAction.Cancel; ProtectionStats.Increment(ProtectionStats.Kind.Warning); Status.Text = "证书验证失败，已阻止连接。"; };
             core.DownloadStarting += DownloadManager.Starting;
+            if (!privateMode && !extensionBarSeeded)
+            {
+                extensionBarSeeded = true;
+                await EnsureBuiltInExtensionAsync(core);
+                await RefreshExtensionUiAsync(core);
+            }
             if (tab.Url != "about:blank") core.Navigate(Uri.TryCreate(tab.Url, UriKind.Absolute, out var tabUri) && (tabUri.Scheme == "http" || tabUri.Scheme == "https" || tabUri.Scheme == "chrome-extension") ? tab.Url : Resolve(tab.Url));
+            if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item &&
+                (string.IsNullOrEmpty(Address.Text) || Address.Text == "about:blank") &&
+                !string.IsNullOrWhiteSpace(core.Source) && core.Source != "about:blank")
+                Address.Text = core.Source;
         }
         catch (Exception ex) { await ShowMessageAsync("标签初始化失败", ex.Message); }
     }
@@ -1670,13 +1691,16 @@ public sealed partial class MainWindow : Window
         ShowCefView(activeCefView);
     }
 
+    // 后台标签离开当前页面至少 5 分钟才会自动休眠；测试环境变量也不能低于此下限。
+    private static readonly TimeSpan HibernationMinIdle = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan HibernationIdle = ResolveHibernationIdle();
 
     private static TimeSpan ResolveHibernationIdle()
     {
         string raw = Environment.GetEnvironmentVariable("CHAOGUANG_TAB_IDLE_SECONDS");
-        if (int.TryParse(raw, out int seconds) && seconds > 0) return TimeSpan.FromSeconds(seconds);
-        return TimeSpan.FromMinutes(15);
+        if (int.TryParse(raw, out int seconds) && seconds > 0)
+            return TimeSpan.FromSeconds(Math.Max(HibernationMinIdle.TotalSeconds, seconds));
+        return HibernationMinIdle;
     }
 
     private void HibernateIdleTabs()
@@ -2329,11 +2353,33 @@ public sealed partial class MainWindow : Window
     private void Go_Click(object sender, RoutedEventArgs e) => NavigateAddress();
     private void Settings_Click(object sender, RoutedEventArgs e) => ShowSettings();
 
+    // 标题栏与整个窗口底色保持不透明，不出现透明条 / 左上角透出桌面的情况。
+    private void ApplyOpaqueTitleBarChrome()
+    {
+        try
+        {
+            bool dark = RootGrid.ActualTheme == ElementTheme.Dark;
+            var chromeColor = dark
+                ? Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 32)
+                : Microsoft.UI.ColorHelper.FromArgb(255, 243, 243, 243);
+            var titleBar = AppWindow.TitleBar;
+            titleBar.BackgroundColor = chromeColor;
+            titleBar.InactiveBackgroundColor = chromeColor;
+            titleBar.ButtonBackgroundColor = chromeColor;
+            titleBar.ButtonInactiveBackgroundColor = chromeColor;
+            titleBar.ForegroundColor = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+            titleBar.ButtonForegroundColor = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+            RootGrid.Background = new SolidColorBrush(chromeColor);
+        }
+        catch (Exception ex) { Trace("标题栏配色不可用：" + ex.Message); }
+    }
+
     private void SetAppTheme(int theme)
     {
         var requested = theme == 1 ? Microsoft.UI.Xaml.ElementTheme.Light : theme == 2 ? Microsoft.UI.Xaml.ElementTheme.Dark : Microsoft.UI.Xaml.ElementTheme.Default;
         var visual = Tabs.XamlRoot?.Content as FrameworkElement;
         if (visual != null) visual.RequestedTheme = requested;
+        ApplyOpaqueTitleBarChrome();
     }
 
     private void ShowSettings()
@@ -2449,7 +2495,7 @@ public sealed partial class MainWindow : Window
         };
 
         // ---- 更新 ----
-        string[] sourceTags = { "github", "gitee" }, sourceNames = { "GitHub 源", "Gitee 源" };
+        string[] sourceTags = { "github", "gitee", "gitcode" }, sourceNames = { "GitHub 源", "Gitee 源", "GitCode 源" };
         var updateSource = new ComboBox { Header = "更新源", ItemsSource = sourceNames, SelectedIndex = Math.Max(0, Array.IndexOf(sourceTags, preferences.UpdateSource)), HorizontalAlignment = HorizontalAlignment.Stretch };
         updateSource.SelectionChanged += async (_, _) => { preferences.UpdateSource = sourceTags[Math.Max(0, updateSource.SelectedIndex)]; await SavePreferencesAsync(); };
         string[] frequencyTags = { "startup", "daily", "monthly", "quarterly", "never" };
@@ -2458,7 +2504,7 @@ public sealed partial class MainWindow : Window
         updateFrequency.SelectionChanged += async (_, _) => { preferences.UpdateFrequency = frequencyTags[Math.Max(0, updateFrequency.SelectedIndex)]; await SavePreferencesAsync(); };
         var checkUpdate = new Button { Content = "立即检查更新" };
         checkUpdate.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = CheckForUpdatesAsync(true)); };
-        var updateHint = new TextBlock { Text = "当前版本 v" + AppVersion + "。更新源为 GitHub / Gitee 的官方 Release：发现新版本后自动下载，exe/msi 安装包在倒计时后自动安装并重启；若发布的是 zip 等压缩包，下载完成后会打开所在文件夹由您手动覆盖。仓库暂无 Release 或网络受限时会明确提示。", FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+        var updateHint = new TextBlock { Text = "当前版本 v" + AppVersion + "。更新源为 GitHub / Gitee / GitCode 的官方 Release：发现新版本后自动下载，exe/msi 安装包在倒计时后自动安装并重启；若发布的是 zip 等压缩包，下载完成后会打开所在文件夹由您手动覆盖。仓库暂无 Release 或网络受限时会明确提示。", FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
 
         var exportConfig = new Button { Content = "导出配置…" };
         exportConfig.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = ExportConfigurationAsync()); };
@@ -2552,7 +2598,7 @@ public sealed partial class MainWindow : Window
         var aiPanel = new StackPanel { Spacing = 10 };
         AddSection("启动与主页", homepage, homepageButtons, homepageStatus, startup, newTabMode, newTabHint);
         AddSection("搜索与外观", search, theme, language, languageHint, fontSize, showTabs, showBookmarks, showHomeButton,
-            new TextBlock { Text = "标签休眠：后台标签闲置约 15 分钟后自动释放内存，重新选中时自动恢复。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
+            new TextBlock { Text = "标签休眠：后台标签离开当前页面至少 5 分钟后才自动释放内存，重新选中时自动恢复。", TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
         AddSection("快捷键与下载", shortcutsButton, wizardButton, askDownloadLocation, chooseFolder, downloadFolderText);
         AddSection("隐私与安全", errorReport, clearBrowsing, adBlock, adList, protectionReport, cookiePolicy, webInspector,
             permissionsButton, clearHistory, clearData,
@@ -2562,18 +2608,6 @@ public sealed partial class MainWindow : Window
         AddSection("密码管理器", helloVault, passwordManager);
         AddSection("更新与配置", updateSource, updateFrequency, checkUpdate, updateHint, exportConfig);
         AddSection("AI 助手", aiPanel);
-
-        var aboutButton = new Button { Content = "关于晁光高速浏览器…", HorizontalAlignment = HorizontalAlignment.Left };
-        aboutButton.Click += async (_, _) =>
-        {
-            try { settingsDialog?.Hide(); } catch { }
-            await ShowAboutAsync();
-        };
-        AddSection("关于我们",
-            new TextBlock { Text = "晁光高速浏览器", FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
-            new TextBlock { Text = "Chaoguang High Speed Browser · 版本 v" + AppVersion + " · " + AppInfo.Codename, FontSize = 12, Opacity = 0.7 },
-            aboutButton,
-            new TextBlock { Text = "Copyright © Linwang", FontSize = 12, Opacity = 0.7 });
 
         var navButtons = new List<Button>();
         foreach (var section in sections)
@@ -2604,6 +2638,25 @@ public sealed partial class MainWindow : Window
                     : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         }
         SelectSettingsSection("启动与主页");
+
+        // 设置里的“关于我们”直接指向统一的“关于我们”对话框（原更多菜单入口已移除）。
+        var aboutNavButton = new Button
+        {
+            Content = "关于我们",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 1, 0, 1),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(6)
+        };
+        aboutNavButton.Click += async (_, _) =>
+        {
+            try { settingsDialog?.Hide(); } catch { }
+            await ShowAboutAsync();
+        };
+        navItems.Children.Add(aboutNavButton);
 
         var root = new Grid { MinWidth = 820, MinHeight = 560 };
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
@@ -2642,7 +2695,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowSetupWizardAsync()
     {
-        // 2.0.0 Annual：全屏科技感启动动画 + 极简分步引导（语言 → 核心偏好 → 启动与界面 → 可选 AI）。
+        // 2.0.1 Annual：全屏科技感启动动画 + 极简分步引导（语言 → 核心偏好 → 启动与界面 → 可选 AI）。
         IntroOverlayVisible = true;
         UpdateCefHostBounds();
         var overlayBg = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(1, 1) };
@@ -2743,9 +2796,9 @@ public sealed partial class MainWindow : Window
         var wizardSoft = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(245, 210, 232, 255));
         var wizardInputBg = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 34, 58, 100));
         var wizardInputBorder = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(190, 104, 184, 255));
-        var wizardButtonBg = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 242, 247, 255));
+        var wizardButtonBg = new SolidColorBrush(Microsoft.UI.Colors.White);
         var wizardButtonBorder = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(220, 150, 215, 255));
-        var wizardAccentBg = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 255, 255, 255));
+        var wizardAccentBg = new SolidColorBrush(Microsoft.UI.Colors.White);
         var wizardButtonText = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 18, 42, 92));
         void StyleWizardText(Control element, bool bold = true)
         {
@@ -2762,12 +2815,18 @@ public sealed partial class MainWindow : Window
         }
         void StyleWizardButton(Button button, bool primary = false)
         {
-            button.Background = primary ? wizardAccentBg : wizardButtonBg;
+            var white = primary ? wizardAccentBg : wizardButtonBg;
+            button.Background = white;
             button.BorderBrush = primary ? wizardButtonBorder : wizardInputBorder;
             button.BorderThickness = new Thickness(1);
             button.CornerRadius = new CornerRadius(8);
             button.Foreground = wizardButtonText;
             button.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            // 覆盖 WinUI Button 默认主题资源，确保悬停/按下/禁用时也不会变成深色或蓝色。
+            button.Resources["ButtonBackground"] = white;
+            button.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 236, 244, 255));
+            button.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 220, 232, 255));
+            button.Resources["ButtonBackgroundDisabled"] = white;
         }
         void SetWizardHeader(object control, string text)
         {
@@ -2790,7 +2849,7 @@ public sealed partial class MainWindow : Window
         };
         var introVer = new TextBlock
         {
-            Text = "2.0.0  ·  ANNUAL", FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Text = AppVersion + "  ·  ANNUAL", FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = new SolidColorBrush(cCyan), HorizontalAlignment = HorizontalAlignment.Center, CharacterSpacing = 180
         };
         var introTag = new TextBlock
@@ -2824,12 +2883,9 @@ public sealed partial class MainWindow : Window
         {
             Content = AppLanguage.T("wizard.skip"), HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 34),
-            Background = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 242, 248, 255)),
-            Foreground = wizardButtonText, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            BorderBrush = wizardButtonBorder,
-            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8),
             Padding = new Thickness(18, 6, 18, 6), FontSize = 12
         };
+        StyleWizardButton(skipIntroButton, true);
         intro.Children.Add(skipIntroButton);
         overlay.Children.Add(intro);
 
@@ -2938,21 +2994,21 @@ public sealed partial class MainWindow : Window
 
         var steps = new List<StackPanel> { stepLang, stepBasic, stepStartup, stepAi };
         var stepTitles = new[] { "wizard.language.header", "wizard.home.header", "wizard.startup.header", "wizard.ai.enable" };
-        var body = new ScrollViewer { Content = stepLang, MaxHeight = 400, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        // 按窗口实际高度（DIP）限制步骤内容高度：卡片内边距、标题、圆点、页脚按钮与间距约占 260 DIP，
+        // 剩余空间全部留给可滚动步骤内容，避免小窗口/高 DPI 下页脚按钮被压缩或裁切。
+        double wizardAvailableHeight = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : 461;
+        // 上限 190 DIP：即使向导在窗口完成最终居中前创建（此时 ActualHeight 偏大），
+        // 卡片总高也能稳定落在 ~430 DIP 内，保证页脚白色按钮完整显示。
+        double wizardBodyMaxHeight = Math.Max(120, Math.Min(190, wizardAvailableHeight - 260));
+        var body = new ScrollViewer { Content = stepLang, MaxHeight = wizardBodyMaxHeight, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         cardContent.Children.Add(body);
 
         var backButton = new Button { Content = AppLanguage.T("wizard.back"), MinWidth = 88, CornerRadius = new CornerRadius(8) };
         StyleWizardButton(backButton);
-        Style accentStyle = Application.Current.Resources.TryGetValue("AccentButtonStyle", out var accentObj) ? accentObj as Style : null;
-        var nextButton = new Button { Content = AppLanguage.T("wizard.next"), MinWidth = 96, Style = accentStyle };
-        nextButton.Background = wizardAccentBg;
-        nextButton.BorderBrush = wizardButtonBorder;
-        nextButton.BorderThickness = new Thickness(1);
-        nextButton.CornerRadius = new CornerRadius(8);
-        nextButton.Foreground = wizardButtonText;
-        nextButton.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        var skipButton = new Button { Content = AppLanguage.T("wizard.skip"), Background = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(215, 242, 248, 255)), BorderBrush = wizardButtonBorder, BorderThickness = new Thickness(1), FontSize = 12, CornerRadius = new CornerRadius(8), Opacity = 0.95 };
-        skipButton.Foreground = wizardButtonText;
+        var nextButton = new Button { Content = AppLanguage.T("wizard.next"), MinWidth = 96 };
+        StyleWizardButton(nextButton, true);
+        var skipButton = new Button { Content = AppLanguage.T("wizard.skip"), FontSize = 12 };
+        StyleWizardButton(skipButton);
         var footer = new Grid { Margin = new Thickness(0, 6, 0, 0) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -2968,7 +3024,7 @@ public sealed partial class MainWindow : Window
         void LocalizeWizard()
         {
             headline.Text = AppLanguage.T(stepTitles[currentStep]);
-            subline.Text = "2.0.0  ·  ANNUAL  ·  " + (currentStep + 1) + " / " + steps.Count;
+            subline.Text = AppVersion + "  ·  ANNUAL  ·  " + (currentStep + 1) + " / " + steps.Count;
             SetWizardHeader(langCombo, AppLanguage.T("wizard.language.header"));
             langHint.Text = AppLanguage.T("wizard.language.hint");
             SetWizardHeader(homepageBox, AppLanguage.T("wizard.home.header"));
@@ -3292,7 +3348,119 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { await ShowMessageAsync("保存 PDF 失败", ex.Message); }
     }
 
-    private void Extensions_Click(object sender, RoutedEventArgs e) => _ = ShowExtensionsAsync();
+    // 模仿 Microsoft Edge 的扩展入口：点击拼图按钮弹出锚定下拉菜单，网页始终保留在后方。
+    // 使用 MenuFlyout（WinUI 会为其创建独立 PopupWindowSiteBridge 顶层窗口），
+    // 由 CefWinUiHost 的 Z 序同步提升到 CEF 网页宿主之上，因此网页不会消失。
+    private async void Extensions_Click(object sender, RoutedEventArgs e) => await ShowExtensionFlyoutAsync();
+
+    private async Task ShowExtensionFlyoutAsync()
+    {
+        if (privateMode)
+        {
+            await ShowMessageAsync("隐私窗口", "隐私窗口使用独立配置文件，不启用扩展。");
+            return;
+        }
+        if (Browser?.CoreWebView2 == null)
+        {
+            await ShowMessageAsync("扩展", "浏览器尚未初始化，请稍后再试。");
+            return;
+        }
+        CloseCefPopup();
+        List<CoreWebView2BrowserExtension> extensions;
+        try { extensions = (await Browser.CoreWebView2.Profile.GetBrowserExtensionsAsync()).Where(item => !IsBuiltInExtension(item)).ToList(); }
+        catch (Exception ex) { await ShowMessageAsync("读取扩展失败", ex.Message); return; }
+
+        var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+        var manage = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "管理扩展", Icon = MenuIcon("\uE7B8") };
+        manage.Click += (_, _) => RunAfterDialogCloses(() => _ = ShowExtensionsAsync());
+        menu.Items.Add(manage);
+        var import = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "导入 CRX…", Icon = MenuIcon("\uE8B5") };
+        import.Click += (_, _) => RunAfterDialogCloses(() => _ = ImportCrxAsync());
+        menu.Items.Add(import);
+        var perms = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "查看 Web 权限", Icon = MenuIcon("\uE9D3") };
+        perms.Click += (_, _) => RunAfterDialogCloses(() => _ = ShowPermissionManagerAsync());
+        menu.Items.Add(perms);
+
+        if (extensions.Count == 0)
+        {
+            menu.Items.Add(new Microsoft.UI.Xaml.Controls.MenuFlyoutSeparator());
+            menu.Items.Add(new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "尚未安装第三方扩展，点击“导入 CRX…”添加。" });
+        }
+        foreach (var extension in extensions)
+        {
+            menu.Items.Add(new Microsoft.UI.Xaml.Controls.MenuFlyoutSeparator());
+            var record = GetExtensionRecord(extension.Id);
+            var details = ReadExtensionManifestDetails(record);
+            var group = new Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem { Text = extension.Name };
+            var icon = LoadExtensionIcon(record);
+            if (icon != null)
+                group.Icon = new Microsoft.UI.Xaml.Controls.IconSourceElement { IconSource = new Microsoft.UI.Xaml.Controls.ImageIconSource { ImageSource = icon } };
+            else
+                group.Icon = new FontIcon { Glyph = "\uE7B8", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets") };
+
+            bool pinned = preferences.PinnedExtensions.Contains(extension.Id);
+            var pinItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = pinned ? "从工具栏取消固定" : "固定到工具栏", Icon = MenuIcon(pinned ? "\uE77A" : "\uE718") };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(pinItem, "pin-extension-" + extension.Id);
+            pinItem.Click += async (_, _) =>
+            {
+                if (pinned) preferences.PinnedExtensions.Remove(extension.Id);
+                else if (!preferences.PinnedExtensions.Contains(extension.Id)) preferences.PinnedExtensions.Add(extension.Id);
+                await SavePreferencesAsync();
+                await RefreshExtensionUiAsync();
+            };
+            group.Items.Add(pinItem);
+
+            var toggleItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = extension.IsEnabled ? "停用" : "启用" };
+            toggleItem.Click += async (_, _) =>
+            {
+                try { await extension.EnableAsync(!extension.IsEnabled); await RefreshExtensionUiAsync(); }
+                catch (Exception ex) { await ShowMessageAsync("更新扩展失败", ex.Message); }
+            };
+            group.Items.Add(toggleItem);
+
+            if (!string.IsNullOrWhiteSpace(details.PopupPage) || !extension.IsEnabled)
+            {
+                var actionItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "打开扩展浮层" };
+                actionItem.Click += (_, _) => RunAfterDialogCloses(() => _ = ShowExtensionPopupAsync(extension, record, ExtensionPinnedBar.Children.OfType<Button>().FirstOrDefault(b => Equals(b.Tag, extension.Id)) ?? ExtensionsButton));
+                group.Items.Add(actionItem);
+            }
+            var openPage = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "打开插件页面", Icon = MenuIcon("\uE8A7") };
+            openPage.Click += async (_, _) => await OpenExtensionPageAsync(extension, record);
+            group.Items.Add(openPage);
+            if (!string.IsNullOrWhiteSpace(details.OptionsPage))
+            {
+                var options = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "扩展选项", Icon = MenuIcon("\uE713") };
+                options.Click += (_, _) => OpenExtensionPageAt(extension.Id, details.OptionsPage);
+                group.Items.Add(options);
+            }
+            if (record != null && !string.IsNullOrWhiteSpace(record.NewTabPage))
+            {
+                bool active = preferences.NewTabMode == "extension" && preferences.NewTabOverrideId == extension.Id;
+                var useAsNewTab = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = active ? "新标签页：使用中" : "设为新标签页" };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(useAsNewTab, "use-as-newtab-" + extension.Id);
+                useAsNewTab.Click += async (_, _) =>
+                {
+                    preferences.NewTabMode = "extension";
+                    preferences.NewTabOverrideId = extension.Id;
+                    await SavePreferencesAsync();
+                    await RefreshExtensionUiAsync();
+                    Status.Text = "新标签页已改为由扩展“" + extension.Name + "”控制。";
+                };
+                group.Items.Add(useAsNewTab);
+            }
+            var detailsItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "详细信息与设置…" };
+            detailsItem.Click += (_, _) => RunAfterDialogCloses(() => _ = ShowExtensionActionsAsync(extension));
+            group.Items.Add(detailsItem);
+            var removeItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = record?.BuiltIn == true ? "内置扩展" : "移除", Icon = MenuIcon("\uE74D"), IsEnabled = record?.BuiltIn != true };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(removeItem, "remove-extension-" + extension.Id);
+            removeItem.Click += async (_, _) => await RemoveExtensionAsync(extension);
+            group.Items.Add(removeItem);
+
+            menu.Items.Add(group);
+        }
+        try { menu.ShowAt(ExtensionsButton); }
+        catch (Exception ex) { AppLog.Write("EXT-UI", "显示扩展菜单失败：" + ex.Message); }
+    }
 
     private async Task ImportCrxAsync()
     {
@@ -3622,12 +3790,16 @@ public sealed partial class MainWindow : Window
             button.Tag = extension.Id;
             ApplyExtensionActionBadge(button, extension.Name, CefExtensionRuntime.GetActionState(extension.Id));
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, extension.Name);
-            var leftHint = string.IsNullOrWhiteSpace(ReadExtensionManifestDetails(record).PopupPage) ? "左键：在页面中显示扩展卡牌/面板" : "左键：显示扩展浮层";
+            var leftHint = string.IsNullOrWhiteSpace(ReadExtensionManifestDetails(record).PopupPage) ? "左键：在页面中显示扩展卡牌/面板" : "左键：显示扩展浮层（点击外部或按 Esc 关闭）";
             ToolTipService.SetToolTip(button, extension.Name + "\n" + extension.Id + "\n" + leftHint + "　右键：网站访问权限与选项" + (extension.IsEnabled ? "" : "\n（已停用）"));
             var target = extension;
             var targetRecord = record;
-            // 左键：显示扩展浮层（不新开标签页）；右键：网站访问权限/选项/删除/取消固定等菜单。
-            button.Click += async (_, _) => await ShowExtensionPopupAsync(target, targetRecord, button);
+            // 左键：Edge 风格锚定浮层（再次点击同一图标可关闭）；右键：网站访问权限/选项/删除/取消固定等菜单。
+            button.Click += async (_, _) =>
+            {
+                if (IsCefPopupOpenFor(button)) { CloseCefPopup(); return; }
+                await ShowExtensionPopupAsync(target, targetRecord, button);
+            };
             button.RightTapped += async (_, _) => await ShowExtensionContextMenuAsync(target, button);
             ExtensionPinnedBar.Children.Add(button);
         }
@@ -3765,16 +3937,11 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
-    private static string ExtensionPopupPage(ExtensionManifestDetails details, ExtensionRecord record)
-    {
-        string page = details.PopupPage ?? details.NewTabPage ?? details.OptionsPage ?? details.SidePanelPage;
-        if (string.IsNullOrWhiteSpace(page) && !string.IsNullOrWhiteSpace(record?.Folder))
-        {
-            if (File.Exists(Path.Combine(record.Folder, "popup.html"))) page = "popup.html";
-            else if (File.Exists(Path.Combine(record.Folder, "index.html"))) page = "index.html";
-        }
-        return page;
-    }
+    // 仅 manifest 中显式声明 action.default_popup 时才显示扩展浮层；
+    // 否则左键应触发 chrome.action.onClicked，让扩展在当前页面注入卡牌/面板，
+    // 不能回退到 newtab/options/sidepanel 或任意 popup.html，否则会盖出一张空白白板。
+    private static string ExtensionPopupPage(ExtensionManifestDetails details, ExtensionRecord record) =>
+        details?.PopupPage;
 
     // 左键点击工具栏扩展：有 default_popup 时显示浮层；无 popup 时触发 chrome.action.onClicked，
     // 让扩展直接把卡牌/面板注入当前页面，而不是在独立弹窗中展示。
@@ -3800,100 +3967,18 @@ public sealed partial class MainWindow : Window
             await ApplyExtensionSiteAccessAsync(extension);
         }
 
-        if (extensionPopupDim == null)
-        {
-            extensionPopupDim = new Border
-            {
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 0, 0, 0)),
-                Visibility = Visibility.Collapsed
-            };
-            Grid.SetRow(extensionPopupDim, 3);
-            extensionPopupDim.Tapped += (_, _) => CloseCefPopup();
-            RootGrid.Children.Add(extensionPopupDim);
-        }
-        if (extensionPopupCard == null)
-        {
-            extensionPopupCard = new Border
-            {
-                Width = 380,
-                Height = 480,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 8, 12, 0),
-                CornerRadius = new CornerRadius(10),
-                Background = ResolveThemeBrush("AcrylicBackgroundFillColorDefaultBrush", new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 38))),
-                BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush", new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
-                BorderThickness = new Thickness(1),
-                Visibility = Visibility.Collapsed
-            };
-            Grid.SetRow(extensionPopupCard, 3);
-            RootGrid.Children.Add(extensionPopupCard);
-        }
-        var root = new StackPanel { Spacing = 8, Padding = new Thickness(12, 10, 12, 10) };
-        var header = new Grid();
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        var icon = LoadExtensionIcon(record);
-        if (icon != null) titleRow.Children.Add(new Image { Width = 24, Height = 24, Source = icon });
-        titleRow.Children.Add(new TextBlock
-        {
-            Text = extension.Name,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            FontSize = 14,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        header.Children.Add(titleRow);
-        var closeButton = new Button
-        {
-            Content = MenuIcon("\uE711"),
-            Width = 30,
-            Height = 30,
-            Padding = new Thickness(0),
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            BorderThickness = new Thickness(0),
-            HorizontalAlignment = HorizontalAlignment.Right
-        };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(closeButton, "关闭扩展浮层");
-        closeButton.Click += (_, _) => CloseCefPopup();
-        Grid.SetColumn(closeButton, 1);
-        header.Children.Add(closeButton);
-        root.Children.Add(header);
-        if (!extension.IsEnabled)
-            root.Children.Add(new TextBlock { Text = "当前站点未授权此扩展，请在右键菜单中调整网站访问权限。", FontSize = 12, Opacity = 0.8, TextWrapping = TextWrapping.Wrap });
-
+        // Edge 风格：有 default_popup 时直接在工具栏图标下方弹出独立浮层窗口，无全屏暗层，网页保持可见。
         string page = ExtensionPopupPage(details, record);
-        var contentArea = new Border { Height = 360, Background = new SolidColorBrush(Microsoft.UI.Colors.White) };
-        if (!string.IsNullOrWhiteSpace(page) && environment != null)
+        if (string.IsNullOrWhiteSpace(page) || environment == null)
         {
-            root.Children.Add(contentArea);
-            var popupView = new Chaoguang.Desktop.Cef.CefWebView();
-            ShowCefPopup(popupView, anchor, extensionPopupDim, extensionPopupCard, contentArea);
-            _ = LoadPopupPageAsync(popupView, extension.Id, page);
-        }
-        else
-        {
-            root.Children.Add(new TextBlock { Text = "该扩展没有声明 popup 页面。", FontSize = 12, Opacity = 0.8, TextWrapping = TextWrapping.Wrap });
-            extensionPopupDim.Visibility = Visibility.Visible;
-            extensionPopupCard.Visibility = Visibility.Visible;
-            extensionPopupCard.Child = root;
+            CloseCefPopup();
             if (extension.IsEnabled)
                 CefExtensionRuntime.FireActionClicked(extension.Id, Browser?.CoreWebView2?.Source ?? "", Browser?.CoreWebView2?.DocumentTitle ?? "");
+            return;
         }
-
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        if (!string.IsNullOrWhiteSpace(details.OptionsPage))
-        {
-            var options = new Button { Content = "扩展选项" };
-            options.Click += (_, _) => { CloseCefPopup(); OpenExtensionPageAt(extension.Id, details.OptionsPage); };
-            actions.Children.Add(options);
-        }
-        var detailsButton = new Button { Content = "详细信息…" };
-        detailsButton.Click += async (_, _) => { CloseCefPopup(); await ShowExtensionActionsAsync(extension); };
-        actions.Children.Add(detailsButton);
-        root.Children.Add(actions);
-        if (extensionPopupCard.Child != root) extensionPopupCard.Child = root;
+        var popupView = new Chaoguang.Desktop.Cef.CefWebView();
+        ShowCefPopup(popupView, anchor, extension.Name);
+        _ = LoadPopupPageAsync(popupView, extension.Id, page);
     }
 
     private async Task LoadPopupPageAsync(Chaoguang.Desktop.Cef.CefWebView popupView, string extensionId, string page)
@@ -3906,8 +3991,6 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { AppLog.Write("CEF-EXT", "加载扩展 popup 失败：" + ex.Message); }
     }
 
-    private Border extensionPopupDim;
-    private Border extensionPopupCard;
 
     // 右键工具栏扩展：按 v1.0.3 需求给出网站访问权限、扩展选项、删除、取消固定、管理所有扩展、查看Web权限。
     private async Task ShowExtensionContextMenuAsync(CoreWebView2BrowserExtension extension, FrameworkElement anchor)

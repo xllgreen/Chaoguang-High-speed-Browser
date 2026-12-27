@@ -15,6 +15,13 @@ $exe = Join-Path $root 'bin\Debug\net8.0-windows10.0.19041.0\win-x64\Chaoguang.D
 $data = Join-Path $env:LOCALAPPDATA 'ChaoguangHighSpeedBrowser'
 $prefsPath = Join-Path $data 'preferences.json'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
+# 使用本地 HTTP 页面验证主页归一化与重启持久化，避免外网连接重置造成误判。
+$homeDir = Join-Path $env:TEMP ('cg-homepage-test-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+[IO.File]::WriteAllText((Join-Path $homeDir 'index.html'), '<!doctype html><html><head><title>Chaoguang Homepage Test</title></head><body>homepage-ok</body></html>', (New-Object Text.UTF8Encoding($false)))
+$homeServer = Start-Process -FilePath 'python' -ArgumentList '-m','http.server','18735','--bind','127.0.0.1','--directory',$homeDir -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 1
+$homeUrl = 'http://127.0.0.1:18735/'
 $seed = @{ Homepage = 'https://cn.bing.com/'; SearchUrl = 'https://cn.bing.com/search?q='; Theme = 0; ShowTabs = $true; ShowStatus = $true; ShowBookmarks = $true; StartupMode = 'homepage'; NewTabMode = 'homepage'; WizardCompleted = $true; Shortcuts = @{} }
 [IO.File]::WriteAllText($prefsPath, ($seed | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
 foreach ($f in 'tab-session.json','closed-tabs.json') { $p = Join-Path $data $f; if (Test-Path $p) { Remove-Item $p -Force } }
@@ -70,29 +77,36 @@ if ($app.Window) {
     Check 'homepage-field-found' ($homeEdit -ne $null) ''
 
     if ($homeEdit) {
-        $homeEdit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('example.com')
+        $homeEdit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($homeUrl)
         Start-Sleep -Milliseconds 400
         Click-Button $app '保存主页' | Out-Null
         Start-Sleep -Seconds 2
         $prefs = Get-Content $prefsPath -Raw | ConvertFrom-Json
-        Check 'homepage-normalized' ($prefs.Homepage.TrimEnd('/') -eq 'https://example.com') ('homepage=' + $prefs.Homepage)
+        Check 'homepage-normalized' ($prefs.Homepage.TrimEnd('/') -eq 'http://127.0.0.1:18735') ('homepage=' + $prefs.Homepage)
 
         $homeEdit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('not a url')
         Start-Sleep -Milliseconds 400
         Click-Button $app '保存主页' | Out-Null
         Start-Sleep -Seconds 1
         $prefs = Get-Content $prefsPath -Raw | ConvertFrom-Json
-        Check 'invalid-homepage-rejected' ($prefs.Homepage.TrimEnd('/') -eq 'https://example.com') ('homepage=' + $prefs.Homepage)
+        Check 'invalid-homepage-rejected' ($prefs.Homepage.TrimEnd('/') -eq 'http://127.0.0.1:18735') ('homepage=' + $prefs.Homepage)
     }
     Click-Button $app '关闭' | Out-Null
 }
 Stop-Browser $app
 
-# persist across restart
+# persist across restart（启动阶段需编译扩展 DNR 规则，地址栏可能在 10 秒后才完成导航提交）
 $app = Start-Browser
-Check 'homepage-persists-across-restart' ((AddressValue $app) -like '*example.com*') ('address=' + (AddressValue $app))
+$restartAddress = ''
+for ($i = 0; $i -lt 30; $i++) {
+    $restartAddress = AddressValue $app
+    if ($restartAddress -like '*127.0.0.1:18735*') { break }
+    Start-Sleep -Milliseconds 500
+}
+Check 'homepage-persists-across-restart' ($restartAddress -like '*127.0.0.1:18735*') ('address=' + $restartAddress)
 Stop-Browser $app
 
+if (-not $homeServer.HasExited) { Stop-Process -Id $homeServer.Id -Force -ErrorAction SilentlyContinue }
 $seed.Homepage = 'https://cn.bing.com/'
 [IO.File]::WriteAllText($prefsPath, ($seed | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
 

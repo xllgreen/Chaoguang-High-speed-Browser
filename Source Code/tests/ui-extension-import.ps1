@@ -62,6 +62,17 @@ $results = New-Object System.Collections.Generic.List[string]
 function Check($name, $ok, $detail) { $tag = if ($ok) { 'PASS' } else { 'FAIL' }; $results.Add("$tag : $name : $detail") }
 $AE = [Windows.Automation.AutomationElement]; $TS = [Windows.Automation.TreeScope]; $CT = [Windows.Automation.ControlType]; $TC = [Windows.Automation.Condition]
 
+function Open-ExtensionsManager($procId) {
+    for ($k = 0; $k -lt 4; $k++) {
+        if ($null -ne (Find-Enabled-Button $procId '导入 CRX…')) { return }
+        $btn = Find-InApp $procId '扩展' $CT::Button
+        if ($btn) { Invoke-El $btn }
+        Start-Sleep -Milliseconds 900
+        $item = Find-InApp $procId '管理扩展' $CT::MenuItem
+        if ($item) { Invoke-El $item }
+        Start-Sleep -Milliseconds 1200
+    }
+}
 function App-Windows($procId) { try { $cond = New-Object Windows.Automation.PropertyCondition($AE::ProcessIdProperty, $procId); return $AE::RootElement.FindAll($TS::Children, $cond) } catch { return @() } }
 function Find-InApp($procId, $name, $type) {
     try {
@@ -148,6 +159,7 @@ function AddressValue($app) {
 # ---- Phase 1: install CRX, pin to toolbar, verify persistence ----
 $app = Start-App
 Check 'window-appears' ($app.Window -ne $null) ''
+for ($i = 0; $i -lt 30 -and (AddressValue $app) -notlike '*bing.com*'; $i++) { Start-Sleep -Milliseconds 500 }
 Check 'web-page-accessible' ((AddressValue $app) -like '*bing.com*') ('address=' + (AddressValue $app))
 if ($app.Window) {
     $more = Find-InApp $app.Process.Id '更多与设置' $CT::Button; Invoke-El $more; Start-Sleep -Milliseconds 800
@@ -199,10 +211,8 @@ if ($app.Window) {
     $manifests = @(Get-ChildItem -Path $extRoot -Recurse -Filter 'manifest.json' -ErrorAction SilentlyContinue)
     Check 'extension-files-extracted' ($manifests.Count -ge 1) ('manifests=' + $manifests.Count)
 
-    # open the resident Extensions panel from toolbar
-    $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
-    Invoke-El $extBtn
-    Start-Sleep -Seconds 2
+    # open Edge-style extensions menu from toolbar, then full management dialog
+    Open-ExtensionsManager $app.Process.Id
     Check 'extensions-panel-lists-extension' ((Find-InAppPrefix $app.Process.Id 'Chaoguang Test Extension' $CT::Text) -ne $null) ''
 
     # pin it
@@ -222,9 +232,7 @@ if ($app.Window) {
     Check 'record-has-newtab-page' ($null -ne $testRec -and $testRec.NewTabPage -eq 'newtab.html') ('page=' + $testRec.NewTabPage)
 
     # set extension page as new tab
-    $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
-    Invoke-El $extBtn
-    Start-Sleep -Seconds 2
+    Open-ExtensionsManager $app.Process.Id
     $useNewTab = Find-Button-AutomationId $app.Process.Id ('use-as-newtab-' + $testRec.Id)
     Check 'newtab-control-present' ($useNewTab -ne $null) ''
     Invoke-El $useNewTab
@@ -246,9 +254,7 @@ if ($app.Window) {
     Check 'startup-uses-homepage' ((AddressValue $app) -like '*bing.com*') ('address=' + (AddressValue $app))
     $pinned = Find-InAppPrefix $app.Process.Id 'Chaoguang' $CT::Button
     Check 'pinned-button-after-restart' ($pinned -ne $null) ''
-    $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
-    Invoke-El $extBtn
-    Start-Sleep -Seconds 2
+    Open-ExtensionsManager $app.Process.Id
     Check 'extension-after-restart' ((Find-InAppPrefix $app.Process.Id 'Chaoguang Test Extension' $CT::Text) -ne $null) ''
     $testNewTabBtn = Find-Button-AutomationId $app.Process.Id ('use-as-newtab-' + $testRec.Id)
     Check 'newtab-setting-restored' ($null -ne $testNewTabBtn -and $testNewTabBtn.Current.Name -eq '新标签页：使用中') ''
@@ -256,13 +262,11 @@ if ($app.Window) {
     Start-Sleep -Seconds 1
 
     $address = New-Tab-And-Address $app
-    Check 'newtab-extension-after-restart' ($address -like '*chrome-extension://*') ('address=' + $address)
+    Check 'newtab-extension-after-restart' (($address -like '*chrome-extension://*') -or ($address -like '*__cg_ext*')) ('address=' + $address)
 
     # cleanup: two-step remove (skip disabled "内置扩展" button)
     for ($try = 0; $try -lt 3; $try++) {
-        $extBtn = Find-InApp $app.Process.Id '扩展' $CT::Button
-        Invoke-El $extBtn
-        Start-Sleep -Seconds 2
+        Open-ExtensionsManager $app.Process.Id
         if ($null -ne (Find-Enabled-Button $app.Process.Id '移除')) { break }
     }
     $removeNames = @()

@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -53,6 +54,19 @@ function Find-Prefix($procId, $prefix, $type) {
     return $null
 }
 function Invoke-El($el) { if ($el) { try { $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} } }
+function Select-Combo($combo, $itemName) {
+    if (-not $combo) { return $false }
+    try {
+        $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        Start-Sleep -Milliseconds 300
+        $cond = New-Object Windows.Automation.PropertyCondition($AE::NameProperty, $itemName)
+        foreach ($el in $combo.FindAll($TS::Descendants, $cond)) {
+            $el.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            return $true
+        }
+    } catch {}
+    return $false
+}
 function Click-Button($procId, $name) { $b = Find-InApp $procId $name $CT::Button; Invoke-El $b; return $b }
 function Open-Settings($procId) {
     Click-Button $procId '更多与设置' | Out-Null
@@ -86,21 +100,34 @@ try {
     Check 'settings-choose-download-folder' ((Find-InApp $p.Id '选择默认下载文件夹…' $CT::Button) -ne $null) ''
     Settings-Section $p.Id '更新与配置'
     Check 'settings-export-button' ((Find-InApp $p.Id '导出配置…' $CT::Button) -ne $null) ''
-    Check 'settings-update-source' ((Find-InApp $p.Id '更新源' $CT::ComboBox) -ne $null) ''
+    $sourceCombo = Find-InApp $p.Id '更新源' $CT::ComboBox
+    Check 'settings-update-source' ($sourceCombo -ne $null) ''
+    Check 'settings-update-source-gitcode-option' (Select-Combo $sourceCombo 'GitCode 源') ''
+    Start-Sleep -Milliseconds 500
+    $prefsNow = Get-Content $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Check 'gitcode-source-persisted' ($prefsNow.UpdateSource -eq 'gitcode') ("UpdateSource=$($prefsNow.UpdateSource)")
+    Select-Combo $sourceCombo 'GitHub 源' | Out-Null
+    Start-Sleep -Milliseconds 800
     Check 'settings-update-frequency' ((Find-InApp $p.Id '自动检查更新' $CT::ComboBox) -ne $null) ''
     Check 'settings-check-update-button' ((Find-InApp $p.Id '立即检查更新' $CT::Button) -ne $null) ''
     Click-Button $p.Id '关闭' | Out-Null
-    Start-Sleep -Seconds 1
+    Start-Sleep -Seconds 2
 
-    Click-Button $p.Id '更多与设置' | Out-Null
-    Start-Sleep -Milliseconds 800
-    Invoke-El (Find-InApp $p.Id '关于我们' $CT::MenuItem)
+    Open-Settings $p.Id
+    Click-Button $p.Id '关于我们' | Out-Null
     Start-Sleep -Seconds 2
     Check 'about-dialog-version' ((Find-Prefix $p.Id 'Chaoguang High Speed Browser' $CT::Text) -ne $null) ''
     Check 'about-dialog-copyright' ((Find-InApp $p.Id 'Copyright © Linwang' $CT::Text) -ne $null) ''
     Check 'about-dialog-ai-note' ((Find-InApp $p.Id '本项目部分使用 AI 辅助开发。' $CT::Text) -ne $null) ''
+    Check 'about-has-qoder' ((Find-InApp $p.Id 'Qoder — qoder.com' $CT::Hyperlink) -ne $null) ''
+    Check 'about-has-codebuddy' ((Find-InApp $p.Id 'CodeBuddy — codebuddy.ai' $CT::Hyperlink) -ne $null) ''
     Click-Button $p.Id '关闭' | Out-Null
     Start-Sleep -Seconds 1
+    Click-Button $p.Id '更多与设置' | Out-Null
+    Start-Sleep -Milliseconds 700
+    Check 'more-menu-no-about' ((Find-InApp $p.Id '关于我们' $CT::MenuItem) -eq $null) ''
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 500
 
     Open-Settings $p.Id
     Settings-Section $p.Id '更新与配置'

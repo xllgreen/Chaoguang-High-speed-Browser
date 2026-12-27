@@ -444,7 +444,7 @@ internal static class AdBlocker
     }
 }
 
-/// <summary>把错误报告上传到 GitHub / Gitee 的 issue（需配置访问令牌；未配置时本地保存）。</summary>
+/// <summary>把错误报告上传到 GitHub / Gitee / GitCode 的 issue（需配置访问令牌；未配置时本地保存）。</summary>
 internal static class ErrorReporter
 {
     public static bool Enabled { get; set; } = true;
@@ -483,6 +483,17 @@ internal static class ErrorReporter
                 using var resp = await Client.PostAsync("https://gitee.com/api/v5/repos/xll04/chaoguang-high-speed-browser/issues",
                     new StringContent(payload, Encoding.UTF8, "application/json"));
                 AppLog.Write("ERRORREPORT", "Gitee 上传状态：" + (int)resp.StatusCode);
+                if (!resp.IsSuccessStatusCode) SaveLocal(title, body);
+            }
+            else if (Source == "gitcode")
+            {
+                string token = Environment.GetEnvironmentVariable("CHAOGUANG_GITCODE_TOKEN");
+                if (string.IsNullOrWhiteSpace(token)) { SaveLocal(title, body); return; }
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    "https://api.gitcode.com/api/v5/repos/XLL111/Chaoguang-High-speed-Browser/issues?access_token=" + Uri.EscapeDataString(token));
+                request.Content = new StringContent(JsonSerializer.Serialize(new { title, body }), Encoding.UTF8, "application/json");
+                using var resp = await Client.SendAsync(request);
+                AppLog.Write("ERRORREPORT", "GitCode 上传状态：" + (int)resp.StatusCode);
                 if (!resp.IsSuccessStatusCode) SaveLocal(title, body);
             }
             else

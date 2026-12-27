@@ -2,6 +2,35 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本格式为主版本号.次版本号.修订号。
 
+## [2.0.1] - 2026-12-26
+
+维护版本：新增 GitCode 下载源并同步版本元数据。
+
+### 新增 / Added
+
+- **GitCode 更新/下载源**：设置 →「更新与配置」的「更新源」新增 `GitCode 源`，对应发布页 `https://gitcode.com/XLL111/Chaoguang-High-speed-Browser/releases`，通过 `https://api.gitcode.com/api/v5/repos/XLL111/Chaoguang-High-speed-Browser/releases` 读取 Release 与资产直链；关于页同步加入 GitCode 仓库链接。
+- **错误报告目标对齐**：`ErrorReporter.Source` 为 `gitcode` 时使用 `CHAOGUANG_GITCODE_TOKEN` 上传到 GitCode Issue，避免误投 GitHub / Gitee。
+- **关于页特别支持**：在 Qoder 下新增 CodeBuddy 链接；「关于我们」入口统一到设置侧栏，移除更多菜单中的重复项。
+
+### 修复 / Fixed
+
+- **Edge 风格扩展与弹层 Z 序**：扩展拼图菜单改用独立 `MenuFlyout`，带 `default_popup` 的扩展锚定工具栏图标下方，无 popup 的扩展触发 `chrome.action.onClicked`；打开「更多与设置」及扩展菜单时不再隐藏网页，独立 Popup 提升为 `HWND_TOP`。
+- **设置页遮挡与黑条**：窗口内 `ContentDialog` 使用仅在前台更新的网页快照垫底并暂隐 CEF 宿主，快照优先 `PrintWindow` 并校验非黑，避免设置被网页盖住或出现左上角黑条。
+- **窗口居中**：移除把物理像素误当作 DIP 的 `ClampWindowToDisplay()`，并同步 `WINDOWPLACEMENT.RcNormalPosition`，窗口稳定居中于工作区。
+- **标题栏透明条**：标题栏与窗口底色改为不透明并同步原生caption按钮配色，不再透出桌面；启动地址栏同步事件提前订阅，避免地址停在 `about:blank`。
+- **网页区域对齐**：CEF 宿主改用 `ClientToScreen` 客户区原点计算位置，避开 WinUI 不可见 resize 边框，正常窗口与最大化窗口下网页均与上方工具栏对齐且不超出窗口框体。
+- **引导按钮与布局**：所有向导按钮（含启动跳过、上一步、下一步、完成与预设按钮）统一纯白背景并覆盖 WinUI 按钮状态资源；按窗口高度限制步骤滚动区，防止小窗口/高 DPI 下页脚按钮被压扁。
+- **个人资料错误**：加入单实例 Mutex 与已有窗口激活、Singleton 锁清理及损坏 `Local State` / `Preferences` 自动备份重建，避免多开或配置损坏触发 Chromium「发生个人资料错误」。
+- **网页焦点快捷键**：CEF 键盘处理器转发浏览器级快捷键（Ctrl+W/T/L 等），网页获得焦点时仍可正常关闭/新建标签与聚焦地址栏。
+
+### 变更 / Changed
+
+- **标签休眠**：后台标签离开当前页面至少 5 分钟后才自动休眠（含测试环境变量下限），检查周期 30 秒；设置说明同步更新。
+- **网页速度与内存**：启用 200 MB 磁盘缓存、同站点共享渲染进程、单页 V8 堆上限 512 MB、禁用后台网络请求，并恢复后台标签定时器节流以降低 CPU / 内存占用。
+- 版本号统一更新为 `2.0.1`（`AppInfo.Version`、`.csproj`、`ChaoguangBrowser.iss`、关于页与首次进入向导）；`AppId` 保持不变，可从旧版平滑升级。
+
+[2.0.1]: https://gitcode.com/XLL111/Chaoguang-High-speed-Browser/releases
+
 ## [2.0.0] - 2026-12-26
 
 内部项目名称 **Annual**。完整保留 v1.0.3 的全部功能（独立 CEF 内核、MV2/MV3 扩展引擎、工具栏与地址栏精简、下载侧边栏、设置左右分栏、站点信息与权限、书签栏与标签栏修复等），并围绕首次进入体验与多语言进行升级。

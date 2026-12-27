@@ -485,10 +485,34 @@ public sealed class CoreWebView2
             string url = request?.Url ?? "";
             if (url.Contains("__cg_msg", StringComparison.OrdinalIgnoreCase))
                 return CefExtensionRuntime.HandleBridgeRequest(url, request.PostData, chromiumWebBrowser, browser, frame);
+            if (url.IndexOf("__cg_asset", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var assetQuery = new System.Collections.Specialized.NameValueCollection();
+                try { assetQuery = System.Web.HttpUtility.ParseQueryString(new Uri(url).Query); } catch { }
+                string assetExtId = assetQuery["extId"] ?? "";
+                string assetPath = assetQuery["p"] ?? "";
+                var assetHandler = CefExtensionEngine.CreateResourceHandler(frame, "chrome-extension://" + assetExtId + "/" + assetPath);
+                if (assetHandler is CefSharp.ResourceHandler corsHandler)
+                {
+                    corsHandler.Headers["Access-Control-Allow-Origin"] = "*";
+                    corsHandler.Headers["Cache-Control"] = "no-store";
+                }
+                return assetHandler;
+            }
             // chrome-extension 是 Chromium 内部保留方案，CefSettings.RegisterScheme 不一定生效；
             // 统一在主浏览器 RequestHandler 中接管扩展资源，确保后台页、popup、选项页与 chrome.runtime.getURL 可用。
             if (CefExtensionEngine.TryParseVirtualUrl(url, out var extId, out var relative))
-                return CefExtensionEngine.CreateResourceHandler(frame, "chrome-extension://" + extId + "/" + relative);
+            {
+                var extHandler = CefExtensionEngine.CreateResourceHandler(frame, "chrome-extension://" + extId + "/" + relative);
+                // 宿主网页通过 fetch 按需加载 content_scripts，虚拟源响应必须带 CORS 头，否则会被同源策略拦截。
+                if (extHandler is CefSharp.ResourceHandler corsHandler)
+                {
+                    corsHandler.Headers["Access-Control-Allow-Origin"] = "*";
+                    corsHandler.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                    corsHandler.Headers["Access-Control-Allow-Headers"] = "*";
+                }
+                return extHandler;
+            }
             return owner.RaiseWebResourceRequested(url, request?.Method, request?.ResourceType.ToString() ?? "");
         }
 
@@ -506,6 +530,7 @@ public sealed class CoreWebView2
                 }
                 // 扩展内部请求不受广告/DNR 规则拦截，避免后台页、popup 与桥消息被误杀。
                 if (url.Contains("__cg_msg", StringComparison.OrdinalIgnoreCase) ||
+                    url.Contains("__cg_asset", StringComparison.OrdinalIgnoreCase) ||
                     url.StartsWith(CefExtensionEngine.VirtualOrigin + "/", StringComparison.OrdinalIgnoreCase))
                     return CefReturnValue.Continue;
                 string resourceType = request.ResourceType.ToString();
@@ -865,6 +890,9 @@ public sealed class CoreWebView2
         }
         public void OnContextReleased(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame) { }
         public void OnFocusedNodeChanged(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, IDomNode node) { }
-        public void OnUncaughtException(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, JavascriptException exception) { }
+        public void OnUncaughtException(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, JavascriptException exception)
+        {
+            try { AppLog.Write("CEF-JS", (frame?.Url ?? "") + " " + exception?.Message); } catch { }
+        }
     }
 }

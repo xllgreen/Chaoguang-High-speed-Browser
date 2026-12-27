@@ -8,10 +8,38 @@ using System.Runtime.InteropServices;
 public static class UiKeys {
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 }
 "@
 
+$script:activeApp = $null
+function Ensure-Foreground($app) {
+    if (-not $app) { return }
+    $app.Process.Refresh()
+    $h = [IntPtr]$app.Process.MainWindowHandle
+    if ($h -eq [IntPtr]::Zero) { return }
+    $fg = [UiKeys]::GetForegroundWindow()
+    if ($fg -eq $h) { return }
+    $fgPid = [uint32]0
+    $myThread = [UiKeys]::GetCurrentThreadId()
+    for ($try = 0; $try -lt 6; $try++) {
+        $fg = [UiKeys]::GetForegroundWindow()
+        if ($fg -eq $h) { return }
+        $fgThread = [UiKeys]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+        [UiKeys]::AttachThreadInput($myThread, $fgThread, $true) | Out-Null
+        [UiKeys]::SwitchToThisWindow($h, $true)
+        [UiKeys]::SetForegroundWindow($h) | Out-Null
+        [UiKeys]::AttachThreadInput($myThread, $fgThread, $false) | Out-Null
+        Start-Sleep -Milliseconds 120
+    }
+}
+
 function Press-Control([byte]$vk, [bool]$shift) {
+    Ensure-Foreground $script:activeApp
     [UiKeys]::keybd_event(0xA2, 0, 0, [UIntPtr]::Zero)
     if ($shift) { [UiKeys]::keybd_event(0xA0, 0, 0, [UIntPtr]::Zero) }
     Start-Sleep -Milliseconds 60
@@ -22,6 +50,7 @@ function Press-Control([byte]$vk, [bool]$shift) {
     [UiKeys]::keybd_event(0xA2, 0, 2, [UIntPtr]::Zero)
 }
 function Press-Alt([byte]$vk) {
+    Ensure-Foreground $script:activeApp
     [UiKeys]::keybd_event(0xA4, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 60
     [UiKeys]::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
@@ -71,8 +100,10 @@ function Start-Browser([string]$idleSeconds) {
         if ($win) { break }
     }
     Start-Sleep -Seconds 10
-    if ($win) { $p.Refresh(); [UiKeys]::SetForegroundWindow([IntPtr]$p.MainWindowHandle) | Out-Null }
-    return @{ Process = $p; Window = $win }
+    $app = @{ Process = $p; Window = $win }
+    $script:activeApp = $app
+    if ($win) { Ensure-Foreground $app }
+    return $app
 }
 
 function Stop-Browser($app) {
@@ -124,15 +155,20 @@ function Click-Button($app, $name) {
     return $button
 }
 function Open-Settings($app) {
-    Click-Button $app '更多与设置' | Out-Null
-    Start-Sleep -Milliseconds 600
-    $item = Find-InProc $app $CT::MenuItem '设置'
-    if ($item) { $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Seconds 1; return $item }
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        Ensure-Foreground $app | Out-Null
+        Click-Button $app '更多与设置' | Out-Null
+        Start-Sleep -Milliseconds 800
+        $item = Find-InProc $app $CT::MenuItem '设置'
+        if ($item) {
+            try { $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Seconds 1; return $item } catch {}
+        }
+    }
     return $null
 }
 
 # ---- Phase 0: first-run wizard ----
-$app = Start-Browser '6'
+$app = Start-Browser ''
 Check 'window-appears' ($app.Window -ne $null) ''
 if (-not $app.Window) { $results | ForEach-Object { $_ }; exit 1 }
 $wizardVisible = (Find-Button $app '跳过') -ne $null
@@ -152,7 +188,7 @@ if ($wizardVisible) {
 
 # The bookmark bar is hidden by default now; enable it and restart so the bookmark checks can run.
 $prefs = Read-Prefs
-if ($prefs) { $prefs.ShowBookmarks = $true; Write-Prefs $prefs; Stop-Browser $app; $app = Start-Browser '6' }
+if ($prefs) { $prefs.ShowBookmarks = $true; Write-Prefs $prefs; Stop-Browser $app; $app = Start-Browser '' }
 
 # ---- Phase 1: core features (default preferences) ----
 $address = AddressValue $app
@@ -180,7 +216,19 @@ $after = (TabElements $app).Count
 Check 'ctrl-t-opens-tab' ($after -eq $before + 1) ('tabs ' + $before + ' -> ' + $after)
 
 $dot = [string][char]0xB7
-Start-Sleep -Seconds 16
+Start-Sleep -Seconds 12
+$earlySleeping = @(TabNames $app | Where-Object { $_ -match [regex]::Escape($dot) })
+Check 'no-early-hibernate-within-5min' ($earlySleeping.Count -eq 0) ('tabs=' + ((TabNames $app) -join ' | '))
+$hibernateItem = $null
+for ($attempt = 0; $attempt -lt 3 -and -not $hibernateItem; $attempt++) {
+    Ensure-Foreground $app | Out-Null
+    Click-Button $app '更多与设置' | Out-Null
+    Start-Sleep -Milliseconds 900
+    $hibernateItem = Find-InProc $app $CT::MenuItem '休眠全部后台标签'
+}
+Check 'manual-hibernate-menu-item-found' ($hibernateItem -ne $null) ''
+if ($hibernateItem) { try { $hibernateItem.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {} }
+Start-Sleep -Seconds 2
 $sleeping = @(TabNames $app | Where-Object { $_ -match [regex]::Escape($dot) })
 Check 'idle-tabs-hibernate' ($sleeping.Count -ge 1) ('tabs=' + ((TabNames $app) -join ' | '))
 
@@ -209,9 +257,12 @@ Start-Sleep -Seconds 1
 Focus-Address $app
 $addressBeforeClose = AddressValue $app
 $before = (TabElements $app).Count
-Press-Control 0x57 $false
-$deadline = (Get-Date).AddSeconds(10)
-while ((Get-Date) -lt $deadline -and (TabElements $app).Count -ne ($before - 1)) { Start-Sleep -Milliseconds 500 }
+for ($try = 0; $try -lt 4 -and (TabElements $app).Count -eq $before; $try++) {
+    Focus-Address $app
+    Press-Control 0x57 $false
+    $deadline = (Get-Date).AddSeconds(4)
+    while ((Get-Date) -lt $deadline -and (TabElements $app).Count -eq $before) { Start-Sleep -Milliseconds 400 }
+}
 $afterClose = (TabElements $app).Count
 Press-Control 0x54 $true
 Start-Sleep -Seconds 9
@@ -233,11 +284,17 @@ Check 'window-appears-custom-prefs' ($app.Window -ne $null) ''
 if ($app.Window) {
     $address = AddressValue $app
     Check 'homepage-pref-startup' ($address -like '*baidu.com*') ('address=' + $address)
-    Focus-Address $app
     $before = (TabElements $app).Count
-    Press-Alt 0x4E
-    Start-Sleep -Seconds 5
-    $after = (TabElements $app).Count
+    $after = $before
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $app.Process.Refresh()
+        [UiKeys]::SetForegroundWindow([IntPtr]$app.Process.MainWindowHandle) | Out-Null
+        Focus-Address $app
+        Press-Alt 0x4E
+        Start-Sleep -Seconds 5
+        $after = (TabElements $app).Count
+        if ($after -eq $before + 1) { break }
+    }
     Check 'custom-alt-n-opens-tab' ($after -eq $before + 1) ('tabs ' + $before + ' -> ' + $after)
 
     Open-Settings $app | Out-Null

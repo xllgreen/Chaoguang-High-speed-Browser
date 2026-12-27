@@ -7,7 +7,7 @@ namespace Chaoguang.Desktop;
 /// <summary>应用级常量，避免服务层与 UI 层相互依赖。</summary>
 internal static class AppInfo
 {
-    public const string Version = "2.0.0";
+    public const string Version = "2.0.1";
     public const string Codename = "Annual";
 }
 
@@ -90,10 +90,11 @@ internal sealed class UpdateNotFoundException : Exception
 
 internal static class UpdateService
 {
-    // Release API：指向真实 GitHub / Gitee 仓库。GitHub 用 /releases/latest 取最新正式版；
-    // Gitee 没有 /releases/latest 端点（实测 404），改用发布列表取最新一条，解析器会处理 JSON 数组。
+    // Release API：指向真实 GitHub / Gitee / GitCode 仓库。GitHub 用 /releases/latest 取最新正式版；
+    // Gitee 与 GitCode 用发布列表取最新一条正式版，解析器会处理 JSON 数组。
     public const string GitHubFeed = "https://api.github.com/repos/xllgreen/Chaoguang-High-speed-Browser/releases/latest";
     public const string GiteeFeed = "https://gitee.com/api/v5/repos/xll04/chaoguang-high-speed-browser/releases?per_page=20";
+    public const string GitCodeFeed = "https://api.gitcode.com/api/v5/repos/XLL111/Chaoguang-High-speed-Browser/releases?direction=desc&per_page=20";
 
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(15) };
 
@@ -101,7 +102,12 @@ internal static class UpdateService
     {
         string over = Environment.GetEnvironmentVariable("CHAOGUANG_UPDATE_FEED");
         if (!string.IsNullOrWhiteSpace(over)) return over;
-        return source == "gitee" ? GiteeFeed : GitHubFeed;
+        return source switch
+        {
+            "gitee" => GiteeFeed,
+            "gitcode" => GitCodeFeed,
+            _ => GitHubFeed
+        };
     }
 
     public static async Task<UpdateInfo> CheckAsync(string source, Version current, CancellationToken token = default)
@@ -166,6 +172,13 @@ internal static class UpdateService
             if (rel.ValueKind != JsonValueKind.Object) continue;
             bool draft = rel.TryGetProperty("draft", out var d) && d.ValueKind == JsonValueKind.True;
             bool prerelease = rel.TryGetProperty("prerelease", out var p) && p.ValueKind == JsonValueKind.True;
+            if (rel.TryGetProperty("release_status", out var st) && st.ValueKind == JsonValueKind.String)
+            {
+                string status = st.GetString() ?? "";
+                if (status.Equals("draft", StringComparison.OrdinalIgnoreCase)) draft = true;
+                if (status.Equals("pre_release", StringComparison.OrdinalIgnoreCase) ||
+                    status.Equals("prerelease", StringComparison.OrdinalIgnoreCase)) prerelease = true;
+            }
             if (draft) continue;
             if (!hasNonDraft) { firstNonDraft = rel; hasNonDraft = true; }
             if (!prerelease && !hasStable) { firstStable = rel; hasStable = true; }
@@ -218,7 +231,8 @@ internal static class UpdateService
         if (!IsSupportedDownloadScheme(value)) return false;
         var uri = new Uri(value);
         if (uri.Scheme == "file") return true;
-        if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase)) return false;
+        if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) ||
+            uri.Host.Equals("api.gitcode.com", StringComparison.OrdinalIgnoreCase)) return false;
         if ((uri.AbsolutePath ?? "").Contains("/api/v5/", StringComparison.OrdinalIgnoreCase)) return false;
         string ext = System.IO.Path.GetExtension(uri.AbsolutePath ?? "");
         return !string.IsNullOrWhiteSpace(ext) && PackageExtensions.Contains(ext);
@@ -262,6 +276,16 @@ internal static class UpdateService
                 var seg = path.Trim('/').Split('/');
                 if (seg.Length >= 3 && seg[0] == "repos")
                     return "https://github.com/" + seg[1] + "/" + seg[2] + "/releases";
+            }
+            else if (host.Equals("api.gitcode.com", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = path.IndexOf("/repos/", StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    var rest = path.Substring(idx + "/repos/".Length).Trim('/').Split('/');
+                    if (rest.Length >= 2)
+                        return "https://gitcode.com/" + rest[0] + "/" + rest[1] + "/releases";
+                }
             }
             else if (host.Contains("gitee.com", StringComparison.OrdinalIgnoreCase) ||
                      path.Contains("/api/v5/", StringComparison.OrdinalIgnoreCase))

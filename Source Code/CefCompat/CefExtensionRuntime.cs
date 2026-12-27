@@ -211,11 +211,13 @@ public sealed class CefExtensionRuntime
         LoadPermissions();
         foreach (var ext in CefExtensionEngine.Extensions)
             if (ext.Enabled && ext.HasBackground) EnsureBackground(ext);
-        _ = Task.Run(WarmUpRules);
+        // 19 万条 DNR 规则只在后台线程编译，IO 线程永远不等待，避免首屏请求被阻塞数十秒。
+        QueueWarmUpRules();
     }
 
     public static void StopBackgrounds()
     {
+        Interlocked.Exchange(ref warmUpDone, 0);
         lock (Sync)
         {
             foreach (var host in Backgrounds.Values) { try { host.Dispose(); } catch { } }
@@ -325,8 +327,11 @@ public sealed class CefExtensionRuntime
         EnqueueTo(key, json);
     }
 
+    private static readonly Dictionary<string, string> ContextModes = new(StringComparer.Ordinal);
+
     /// <summary>向该扩展所有已注册的 JS 上下文广播事件（存储变更、消息、端口、定时器等）。</summary>
-    private static void Broadcast(string extId, object payload, IWebBrowser exclude = null, string excludeCtx = null)
+    private static void Broadcast(string extId, object payload, IWebBrowser exclude = null, string excludeCtx = null,
+        Func<string, string, bool> contextFilter = null)
     {
         if (string.IsNullOrEmpty(extId)) return;
         string skip = excludeCtx ?? currentContext;
@@ -339,7 +344,16 @@ public sealed class CefExtensionRuntime
             if (string.IsNullOrEmpty(skip)) EnqueueTo(OutboxKey(extId, ""), json);
         }
         else foreach (var ctx in contexts)
-            if (!string.Equals(ctx, skip, StringComparison.Ordinal)) EnqueueTo(OutboxKey(extId, ctx), json);
+        {
+            if (string.Equals(ctx, skip, StringComparison.Ordinal)) continue;
+            if (contextFilter != null)
+            {
+                string mode;
+                lock (Sync) ContextModes.TryGetValue(ctx, out mode);
+                if (!contextFilter(ctx, mode ?? "")) continue;
+            }
+            EnqueueTo(OutboxKey(extId, ctx), json);
+        }
     }
 
     private static void SendToContext(string extId, string ctx, object payload)
@@ -439,6 +453,8 @@ public sealed class CefExtensionRuntime
                 {
                     if (!ActiveContexts.TryGetValue(extId, out var set)) ActiveContexts[extId] = set = new HashSet<string>(StringComparer.Ordinal);
                     set.Add(ctx);
+                    string ctxMode = QueryValue(url, "mode");
+                    if (!string.IsNullOrEmpty(ctxMode)) lock (Sync) ContextModes[ctx] = ctxMode;
                 }
             var body = new StringBuilder();
             if (postData?.Elements != null)
@@ -663,23 +679,37 @@ public sealed class CefExtensionRuntime
                 case "ext-msg":
                 {
                     string fromSeq = seq;
-                    object msgValue = root.TryGetProperty("msg", out var m) ? JsonSerializer.Deserialize<object>(m.GetRawText()) : null;
+                    string msgRaw = root.TryGetProperty("msg", out var m) ? m.GetRawText() : "";
+                    object msgValue = string.IsNullOrEmpty(msgRaw) ? null : JsonSerializer.Deserialize<object>(msgRaw);
+                    if (msgRaw.IndexOf("deck-visibility-request", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        msgRaw.IndexOf("settings-read", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        msgRaw.IndexOf("page-theme-read", StringComparison.OrdinalIgnoreCase) >= 0)
+                        AppLog.Write("CEF-EXT", "MSG " + GetStr(root, "sender") + " " + msgRaw.Substring(0, Math.Min(300, msgRaw.Length)));
+                    // Chrome 的 runtime.sendMessage 只在内容脚本与后台之间投递，不会广播给同页面的其它内容脚本；
+                    // 若把消息投给内容脚本，它们会以 null 抢占回复，导致扩展设置读取失败与卡牌不显示。
+                    string senderMode = GetStr(root, "mode") ?? "";
+                    Func<string, string, bool> msgFilter = string.Equals(senderMode, "background", StringComparison.Ordinal)
+                        ? (ctx, m) => !string.Equals(m, "background", StringComparison.Ordinal)
+                        : (ctx, m) => string.Equals(m, "background", StringComparison.Ordinal);
                     Broadcast(id, new
                     {
-                        t = "ext-msg", extId = id, mode = GetStr(root, "mode"),
+                        t = "ext-msg", extId = id, mode = senderMode,
                         sender = GetStr(root, "sender"), fromExtId = id,
                         msg = msgValue,
                         frameUrl = source?.GetBrowser()?.MainFrame?.Url ?? "",
                         tab = new { id = GetInt(root, "tabId"), url = source?.GetBrowser()?.MainFrame?.Url ?? "" },
                         needReply = root.TryGetProperty("needReply", out var nr) && nr.ValueKind == JsonValueKind.True,
                         fromSeq
-                    }, exclude: source);
+                    }, exclude: source, contextFilter: msgFilter);
                     break;
                 }
                 case "ext-msg-reply":
                 {
                     string to = GetStr(root, "to") ?? "";
-                    object replyValue = root.TryGetProperty("data", out var d) ? JsonSerializer.Deserialize<object>(d.GetRawText()) : null;
+                    string replyRaw = root.TryGetProperty("data", out var d) ? d.GetRawText() : "";
+                    object replyValue = string.IsNullOrEmpty(replyRaw) ? null : JsonSerializer.Deserialize<object>(replyRaw);
+                    if (!string.IsNullOrEmpty(to))
+                        AppLog.Write("CEF-EXT", "REPLY to=" + to + " sender=" + GetStr(root, "sender") + " data=" + replyRaw.Substring(0, Math.Min(200, replyRaw.Length)));
                     Broadcast(id, new { t = "ext-msg-reply", extId = id, sender = GetStr(root, "sender"), to, data = replyValue }, exclude: source);
                     break;
                 }
@@ -750,6 +780,8 @@ public sealed class CefExtensionRuntime
                     string op = GetStr(root, "op") ?? "dynamic";
                     var target = op == "session" ? SessionDnrRules : DynamicDnrRules;
                     object result = new { };
+                    string compileKey = null;
+                    List<string> compileRaw = null;
                     lock (Sync)
                     {
                         if (!target.TryGetValue(id, out var list)) target[id] = list = new List<string>();
@@ -768,10 +800,24 @@ public sealed class CefExtensionRuntime
                                 foreach (var s in en.EnumerateArray()) if (s.ValueKind == JsonValueKind.String) sets.Add(s.GetString());
                             if (root.TryGetProperty("disable", out var dis) && dis.ValueKind == JsonValueKind.Array)
                                 foreach (var s in dis.EnumerateArray()) if (s.ValueKind == JsonValueKind.String) sets.Remove(s.GetString());
+                            QueueWarmUpRules();
+                        }
+                        else if (op == "dynamic" || op == "session")
+                        {
+                            string versionKey = id + ":" + (op == "session" ? "sess" : "dyn");
+                            BumpDnrVersion(versionKey);
+                            compileKey = versionKey + ":" + GetDnrVersion(versionKey);
+                            compileRaw = list.ToList();
                         }
                         if (op == "getDynamic") result = list.ToList();
                         else if (op == "getSession") result = SessionDnrRules.TryGetValue(id, out var session) ? session.ToList() : new List<string>();
                         else if (op == "getRulesets") result = EnabledRulesets.TryGetValue(id, out var current) ? current.ToList() : new List<string>();
+                    }
+                    if (compileKey != null && compileRaw != null)
+                    {
+                        var key = compileKey;
+                        var raw = compileRaw;
+                        _ = Task.Run(() => GetCompiledRules(key, raw));
                     }
                     Reply(source, frame, id, seq, result);
                     break;
@@ -852,18 +898,28 @@ public sealed class CefExtensionRuntime
                     var main = MainWindow.Current?.ActiveCefView?.CoreWebView2;
                     if (main != null)
                     {
+                        string argsJson = details.ValueKind == JsonValueKind.Object &&
+                            details.TryGetProperty("args", out var argsEl) && argsEl.ValueKind == JsonValueKind.Array
+                            ? argsEl.GetRawText() : "[]";
+                        string bridgeArg = "window.__cgExtBridges[" + JsonSerializer.Serialize(ext.Id) + "]";
+                        string bridgeInit = "var __prev=window.chrome;window.chrome=" + bridgeArg + ";";
                         if (details.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array)
                             foreach (var f in files.EnumerateArray())
                                 if (f.ValueKind == JsonValueKind.String)
                                 {
-                                    string code = CefExtensionEngine.ReadExtensionText(ext, f.GetString());
+                                    string rel = f.GetString();
+                                    string path = CefExtensionEngine.ResolveExtensionPath(ext, rel);
+                                    string code = path != null ? CefExtensionEngine.ReadRewrittenExtensionText(ext, path, ext.Id) : null;
                                     if (!string.IsNullOrWhiteSpace(code))
                                         _ = main.ExecuteScriptAsync(op == "css"
                                             ? "var s=document.createElement('style');s.textContent=" + JsonSerializer.Serialize(code) + ";(document.head||document.documentElement).appendChild(s);"
-                                            : code);
+                                            : "(function(){" + CefExtensionEngine.BuildChromeBridge(ext, background: false, assignWindowChrome: false) +
+                                              bridgeInit + "try{" + code + "\n}finally{window.chrome=__prev;}})();");
                                 }
                         if (details.TryGetProperty("func", out var fn) && fn.ValueKind == JsonValueKind.String)
-                            _ = main.ExecuteScriptAsync("(" + fn.GetString() + ")()");
+                            _ = main.ExecuteScriptAsync("(function(){" +
+                                CefExtensionEngine.BuildChromeBridge(ext, background: false, assignWindowChrome: false) +
+                                bridgeInit + "try{return (" + fn.GetString() + ").apply(null," + argsJson + ");}finally{window.chrome=__prev;}})();");
                     }
                     Reply(source, frame, id, seq, new object[0]);
                     break;
@@ -1330,19 +1386,58 @@ public sealed class CefExtensionRuntime
         public static DnrRuleIndex Build(List<string> rawRules)
         {
             var index = new DnrRuleIndex();
-            foreach (var raw in rawRules)
+            if (rawRules == null || rawRules.Count == 0) return index;
+            int workers = Math.Min(4, Environment.ProcessorCount);
+            if (workers <= 1 || rawRules.Count < 2000)
             {
-                CompiledDnrRule rule;
-                try { rule = CompiledDnrRule.Parse(raw); }
-                catch { continue; }
-                if (rule == null) continue;
-                if (!string.IsNullOrEmpty(rule.HostKey))
+                foreach (var raw in rawRules)
                 {
-                    if (!index.HostRules.TryGetValue(rule.HostKey, out var list))
-                        index.HostRules[rule.HostKey] = list = new List<CompiledDnrRule>();
-                    list.Add(rule);
+                    CompiledDnrRule rule;
+                    try { rule = CompiledDnrRule.Parse(raw); }
+                    catch { continue; }
+                    if (rule == null) continue;
+                    if (!string.IsNullOrEmpty(rule.HostKey))
+                    {
+                        if (!index.HostRules.TryGetValue(rule.HostKey, out var list))
+                            index.HostRules[rule.HostKey] = list = new List<CompiledDnrRule>();
+                        list.Add(rule);
+                    }
+                    else index.GenericRules.Add(rule);
                 }
-                else index.GenericRules.Add(rule);
+                return index;
+            }
+            // 19 万条规则在后台多线程分段解析并合并，缩短启动预热耗时。
+            var buckets = new DnrRuleIndex[workers];
+            Parallel.For(0, workers, w =>
+            {
+                var local = new DnrRuleIndex();
+                buckets[w] = local;
+                int start = rawRules.Count * w / workers;
+                int end = rawRules.Count * (w + 1) / workers;
+                for (int i = start; i < end; i++)
+                {
+                    CompiledDnrRule rule;
+                    try { rule = CompiledDnrRule.Parse(rawRules[i]); }
+                    catch { continue; }
+                    if (rule == null) continue;
+                    if (!string.IsNullOrEmpty(rule.HostKey))
+                    {
+                        if (!local.HostRules.TryGetValue(rule.HostKey, out var list))
+                            local.HostRules[rule.HostKey] = list = new List<CompiledDnrRule>();
+                        list.Add(rule);
+                    }
+                    else local.GenericRules.Add(rule);
+                }
+            });
+            foreach (var bucket in buckets)
+            {
+                foreach (var kv in bucket.HostRules)
+                {
+                    if (!index.HostRules.TryGetValue(kv.Key, out var list))
+                        index.HostRules[kv.Key] = list = new List<CompiledDnrRule>();
+                    list.AddRange(kv.Value);
+                }
+                index.GenericRules.AddRange(bucket.GenericRules);
             }
             return index;
         }
@@ -1365,14 +1460,62 @@ public sealed class CefExtensionRuntime
 
     private static readonly Dictionary<string, (int Count, DnrRuleIndex Index)> CompiledDnr = new(StringComparer.OrdinalIgnoreCase);
 
-    private static DnrRuleIndex GetCompiledRules(string key, List<string> rawRules)
+    private static int warmUpDone;
+
+    private static void QueueWarmUpRules()
+    {
+        if (Interlocked.CompareExchange(ref warmUpDone, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // 首屏导航优先：错峰 2.5 秒再编译 19 万条 DNR 规则，并用低线程优先级降低对 UI/渲染的抢占。
+                await Task.Delay(2500);
+                System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.BelowNormal;
+                WarmUpRules();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("CEF-EXT", "预热 DNR 规则失败：" + ex.Message);
+                Interlocked.Exchange(ref warmUpDone, 0);
+            }
+        });
+    }
+
+    private static bool TryGetCompiledRules(string key, out DnrRuleIndex index)
     {
         lock (Sync)
-            if (CompiledDnr.TryGetValue(key, out var cached) && cached.Count == rawRules.Count)
-                return cached.Index;
-        var index = DnrRuleIndex.Build(rawRules);
-        lock (Sync) CompiledDnr[key] = (rawRules.Count, index);
-        return index;
+        {
+            if (CompiledDnr.TryGetValue(key, out var cached)) { index = cached.Index; return true; }
+        }
+        index = null;
+        return false;
+    }
+
+    private static readonly object CompileSync = new();
+    private static readonly Dictionary<string, int> DnrRuleVersions = new(StringComparer.OrdinalIgnoreCase);
+
+    private static void BumpDnrVersion(string key)
+    {
+        lock (Sync) DnrRuleVersions[key] = DnrRuleVersions.TryGetValue(key, out var v) ? v + 1 : 1;
+    }
+
+    private static int GetDnrVersion(string key)
+    {
+        lock (Sync) return DnrRuleVersions.TryGetValue(key, out var v) ? v : 0;
+    }
+
+    private static DnrRuleIndex GetCompiledRules(string key, List<string> rawRules)
+    {
+        lock (CompileSync)
+        {
+            lock (Sync)
+                if (CompiledDnr.TryGetValue(key, out var cached) && cached.Count == rawRules.Count)
+                    return cached.Index;
+            var index = DnrRuleIndex.Build(rawRules);
+            lock (Sync) CompiledDnr[key] = (rawRules.Count, index);
+            return index;
+        }
     }
 
     public static void WarmUpRules()
@@ -1380,10 +1523,27 @@ public sealed class CefExtensionRuntime
         try
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
+            AppLog.Write("CEF-EXT", "开始预热 DNR 规则");
             foreach (var ext in CefExtensionEngine.Extensions)
                 if (ext.Enabled)
                 {
+                    CefExtensionEngine.EnsureDnrRules(ext);
                     var idx = GetCompiledRules(ext.Id, ext.DnrRules);
+                    // 同时预热当前启用的静态规则集组合，避免首次导航请求在 IO 线程编译。
+                    List<string> activeSets;
+                    lock (Sync) activeSets = EnabledRulesets.TryGetValue(ext.Id, out var s) ? s.ToList() : null;
+                    if (activeSets != null && activeSets.Count > 0 && ext.StaticDnrRulesets.Count > 0)
+                    {
+                        activeSets.Sort(StringComparer.OrdinalIgnoreCase);
+                        string key = ext.Id + ":static:" + string.Join(",", activeSets);
+                        var effective = new List<string>();
+                        foreach (var setId in activeSets)
+                            if (ext.StaticDnrRulesets.TryGetValue(setId, out var rs)) effective.AddRange(rs);
+                        // 启用的静态规则集与默认集一致时直接复用已编译索引，避免重复编译 19 万条规则。
+                        if (effective.Count == ext.DnrRules.Count && activeSets.Count >= ext.EnabledStaticRulesets.Count)
+                            lock (Sync) CompiledDnr[key] = (ext.DnrRules.Count, idx);
+                        else GetCompiledRules(key, effective);
+                    }
                     AppLog.Write("CEF-EXT", "DNR 索引就绪 " + ext.Name + " 规则=" + ext.DnrRules.Count +
                         " 域名键=" + idx.HostRules.Count + " 通用=" + idx.GenericRules.Count +
                         " 耗时=" + sw.ElapsedMilliseconds + "ms");
@@ -1409,6 +1569,12 @@ public sealed class CefExtensionRuntime
         foreach (var ext in CefExtensionEngine.Extensions)
         {
             if (!ext.Enabled || ext.Id == null) continue;
+            // 绝不在 CEF IO 线程解析/编译数十 MB 的 DNR 规则；未就绪时直接放行并触发后台预热。
+            if (!ext.DnrRulesLoaded || !TryGetCompiledRules(ext.Id, out var defaultIdx))
+            {
+                QueueWarmUpRules();
+                continue;
+            }
             if (!MainWindow.Current?.IsCefExtensionAllowedOnSite(ext.Id, url) == true) continue;
 
             CompiledDnrRule winner = null;
@@ -1424,20 +1590,20 @@ public sealed class CefExtensionRuntime
             }
             List<string> activeSets;
             lock (Sync) activeSets = EnabledRulesets.TryGetValue(ext.Id, out var s) ? s.ToList() : null;
-            if (activeSets != null && ext.StaticDnrRulesets.Count > 0)
+            if (activeSets != null && activeSets.Count > 0 && ext.StaticDnrRulesets.Count > 0)
             {
                 activeSets.Sort(StringComparer.OrdinalIgnoreCase);
                 string key = ext.Id + ":static:" + string.Join(",", activeSets);
-                var effective = new List<string>();
-                foreach (var id in activeSets)
-                    if (ext.StaticDnrRulesets.TryGetValue(id, out var rs)) effective.AddRange(rs);
-                Consider(GetCompiledRules(key, effective).Candidates(requestHost));
+                if (TryGetCompiledRules(key, out var staticIdx)) Consider(staticIdx.Candidates(requestHost));
+                else QueueWarmUpRules();
             }
-            else Consider(GetCompiledRules(ext.Id, ext.DnrRules).Candidates(requestHost));
+            else Consider(defaultIdx.Candidates(requestHost));
             List<string> dyn, sess;
             lock (Sync) { DynamicDnrRules.TryGetValue(ext.Id, out dyn); SessionDnrRules.TryGetValue(ext.Id, out sess); }
-            if (dyn != null && dyn.Count > 0) Consider(GetCompiledRules(ext.Id + ":dyn", dyn).Candidates(requestHost));
-            if (sess != null && sess.Count > 0) Consider(GetCompiledRules(ext.Id + ":sess", sess).Candidates(requestHost));
+            if (dyn != null && dyn.Count > 0 && TryGetCompiledRules(ext.Id + ":dyn:" + GetDnrVersion(ext.Id + ":dyn"), out var dynIdx))
+                Consider(dynIdx.Candidates(requestHost));
+            if (sess != null && sess.Count > 0 && TryGetCompiledRules(ext.Id + ":sess:" + GetDnrVersion(ext.Id + ":sess"), out var sessIdx))
+                Consider(sessIdx.Candidates(requestHost));
             if (winner != null)
             {
                 if (winner.Allow) return result;

@@ -410,10 +410,15 @@ public sealed class CoreWebView2Environment
                 };
                 settings.CefCommandLineArgs["lang"] = AppLanguage.Current;
                 // 嵌入 WinUI 3 子 HWND 时，Chromium 的原生窗口遮挡检测会误判为被覆盖而停止绘制。
-                settings.CefCommandLineArgs["disable-features"] = "CalculateNativeWinOcclusion,IntensiveWakeUpThrottling";
+                // 其余后台节流保持开启，配合 5 分钟标签休眠降低后台 CPU / 内存占用。
+                settings.CefCommandLineArgs["disable-features"] = "CalculateNativeWinOcclusion";
                 settings.CefCommandLineArgs["disable-backgrounding-occluded-windows"] = "1";
-                settings.CefCommandLineArgs["disable-background-timer-throttling"] = "1";
-                settings.CefCommandLineArgs["disable-renderer-backgrounding"] = "1";
+                // 同站点共享渲染进程并限制单页 V8 堆，减少多标签内存占用。
+                settings.CefCommandLineArgs["process-per-site"] = "1";
+                settings.CefCommandLineArgs["js-flags"] = "--max-old-space-size=512";
+                // 有上限的磁盘缓存加速重复访问，同时禁止后台网络请求抢占前台带宽。
+                settings.CefCommandLineArgs["disk-cache-size"] = "209715200";
+                settings.CefCommandLineArgs["disable-background-networking"] = "1";
                 // 扩展资源经 127.0.0.1 虚拟源提供，HTTPS 页面加载卡牌图片/图标时需允许混合内容。
                 settings.CefCommandLineArgs["allow-running-insecure-content"] = "1";
                 settings.CefCommandLineArgs["allow-insecure-localhost"] = "1";
@@ -444,6 +449,7 @@ public sealed class CoreWebView2Environment
                     IsFetchEnabled = true,
                     SchemeHandlerFactory = new CefExtensionSchemeHandlerFactory()
                 });
+                RepairCorruptProfileJson(root);
                 if (!CefSharp.Cef.Initialize(settings, performDependencyCheck: false))
                     AppLog.Write("CEF-EXT", "CEF 初始化失败（chrome-extension 自定义方案可能未被接受）");
                 initialized = true;
@@ -471,6 +477,25 @@ public sealed class CoreWebView2Environment
             context = builder.Create();
         }
         return Task.FromResult(new CoreWebView2Environment(cache, options, context));
+    }
+
+    /// <summary>个人资料 JSON 损坏时备份并重建，避免 Chromium 弹出“发生个人资料错误”。</summary>
+    private static void RepairCorruptProfileJson(string userDataDir)
+    {
+        foreach (var rel in new[] { "Local State", Path.Combine("Default", "Preferences"), Path.Combine("Default", "Secure Preferences") })
+        {
+            string path = Path.Combine(userDataDir, rel);
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            }
+            catch
+            {
+                try { File.Move(path, path + ".corrupt-" + DateTime.Now.ToString("yyyyMMddHHmmss")); }
+                catch { }
+            }
+        }
     }
 
     public CoreWebView2ContextMenuItem CreateContextMenuItem(string name, object icon, CoreWebView2ContextMenuItemKind kind) =>

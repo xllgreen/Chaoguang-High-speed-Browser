@@ -59,6 +59,8 @@ public sealed class CefExtensionInfo
     public List<string> DnrRules { get; } = new();
     public Dictionary<string, List<string>> StaticDnrRulesets { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> EnabledStaticRulesets { get; } = new();
+    internal readonly List<(string Id, string Path, bool Enabled)> DnrRuleResources = new();
+    public volatile bool DnrRulesLoaded;
     public string ManifestJson { get; set; } = "{}";
     public string BridgeManifestJson { get; set; } = "{}";
 
@@ -163,23 +165,9 @@ public sealed class CefExtensionInfo
                     string id = GetString(entry, "id") ?? "";
                     string rulePath = GetString(entry, "path");
                     if (string.IsNullOrWhiteSpace(rulePath)) continue;
-                    string full = CefExtensionEngine.ResolveExtensionPath(ext, rulePath);
-                    if (full == null) continue;
-                    try
-                    {
-                        using var ruleDoc = JsonDocument.Parse(File.ReadAllText(full, Encoding.UTF8));
-                        if (ruleDoc.RootElement.ValueKind != JsonValueKind.Array) continue;
-                        var rules = new List<string>();
-                        foreach (var rule in ruleDoc.RootElement.EnumerateArray())
-                            if (rule.ValueKind == JsonValueKind.Object) rules.Add(rule.GetRawText());
-                        if (!string.IsNullOrEmpty(id)) ext.StaticDnrRulesets[id] = rules;
-                        if (enabled)
-                        {
-                            if (!string.IsNullOrEmpty(id)) ext.EnabledStaticRulesets.Add(id);
-                            ext.DnrRules.AddRange(rules);
-                        }
-                    }
-                    catch (Exception ex) { AppLog.Write("CEF-EXT", "解析 DNR 规则集失败：" + ex.Message); }
+                    // 规则集可能达数十 MB，延迟到后台线程按需加载，避免拖慢程序进入速度。
+                    ext.DnrRuleResources.Add((id, rulePath, enabled));
+                    if (enabled && !string.IsNullOrWhiteSpace(id)) ext.EnabledStaticRulesets.Add(id);
                 }
             }
         }
@@ -287,6 +275,37 @@ public static class CefExtensionEngine
             catch (Exception ex) { AppLog.Write("CEF-EXT", "加载扩展失败：" + ex.Message); }
         }
         lock (Sync) { Loaded.Clear(); Loaded.AddRange(list); lastLoadUtc = DateTime.UtcNow; }
+    }
+
+    /// <summary>按需解析扩展的静态 DNR 规则集（数十 MB JSON），只解析一次。</summary>
+    public static void EnsureDnrRules(CefExtensionInfo ext)
+    {
+        if (ext == null || ext.DnrRulesLoaded || ext.DnrRuleResources.Count == 0) return;
+        lock (ext)
+        {
+            if (ext.DnrRulesLoaded) return;
+            foreach (var (id, rulePath, enabled) in ext.DnrRuleResources)
+            {
+                string full = ResolveExtensionPath(ext, rulePath);
+                if (full == null) continue;
+                try
+                {
+                    using var ruleDoc = JsonDocument.Parse(File.ReadAllText(full, Encoding.UTF8));
+                    if (ruleDoc.RootElement.ValueKind != JsonValueKind.Array) continue;
+                    var rules = new List<string>();
+                    foreach (var rule in ruleDoc.RootElement.EnumerateArray())
+                        if (rule.ValueKind == JsonValueKind.Object) rules.Add(rule.GetRawText());
+                    if (!string.IsNullOrEmpty(id)) ext.StaticDnrRulesets[id] = rules;
+                    if (enabled)
+                    {
+                        if (!string.IsNullOrEmpty(id)) ext.EnabledStaticRulesets.Add(id);
+                        ext.DnrRules.AddRange(rules);
+                    }
+                }
+                catch (Exception ex) { AppLog.Write("CEF-EXT", "解析 DNR 规则集失败：" + ex.Message); }
+            }
+            ext.DnrRulesLoaded = true;
+        }
     }
 
     // Chrome 匹配模式 -> 正则：<all_urls>、*://*.example.com/*、https://*/* 等。
@@ -428,7 +447,7 @@ public static class CefExtensionEngine
         var sb = new StringBuilder();
         sb.AppendLine(BridgeFactoryScript);
 
-        // 扩展自身页面（含 loopback 虚拟源）已在 CreateResourceHandler 注入该扩展的 window.chrome，
+        // 扩展自身页面（含虚拟源）已在 CreateResourceHandler 注入该扩展的 window.chrome，
         // 此处仅确保桥幂等存在，不再注入 content_scripts 以免扩展脚本重复挂载到自身新标签页。
         if (TryGetExtensionPage(frameUrl, out var pageExt))
         {
@@ -449,15 +468,16 @@ public static class CefExtensionEngine
                 {
                     string text = ReadExtensionText(ext, css);
                     if (string.IsNullOrEmpty(text)) continue;
+                    text = RewriteExtensionUrls(text, ext.Id);
                     sb.AppendLine("(function(){try{var __s=document.createElement('style');__s.textContent=" +
                         JsonSerializer.Serialize(text) + ";(document.head||document.documentElement).appendChild(__s);}catch(e){}})();");
                 }
                 foreach (var js in cs.Js)
                 {
+                    // 直接同步注入（隔离函数作用域），避免异步 fetch + eval 改变扩展脚本的执行时序，
+                    // 否则万象星核的 pageReady 生命周期与卡牌挂载会失败并导致页面空白。
                     string code = ReadExtensionText(ext, js);
                     if (string.IsNullOrEmpty(code)) continue;
-                    // 部分内置扩展（如万象星核 NovaBay / CatCatch 适配器）依赖 globalThis.chrome；
-                    // 在执行期间临时将 window.chrome 指向本扩展的隔离实例，结束后恢复，避免污染网页主世界或跨扩展串号。
                     string runner = "(function(chrome){var __prevChrome=window.chrome;window.chrome=chrome;try{" + code +
                         "\n}catch(e){try{console.warn('扩展脚本 " + JsonSerializer.Serialize(ext.Name + "/" + js) +
                         " 执行失败:',e);}catch(_){}}finally{window.chrome=__prevChrome;}})(" + bridgeArg + ");";
@@ -530,7 +550,7 @@ public static class CefExtensionEngine
                 if (html.Contains("<head", StringComparison.OrdinalIgnoreCase))
                     html = Regex.Replace(html, "(<head[^>]*>)", m => m.Value + bridge, RegexOptions.IgnoreCase);
                 else html = bridge + html;
-                return ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes(html), "text/html", "UTF-8");
+                return CreateExtensionResponse(html, "text/html");
             }
         }
         var sb = new StringBuilder("<!doctype html><html><head><meta charset=\"utf-8\">");
@@ -552,14 +572,60 @@ public static class CefExtensionEngine
             sb.Append("<script src=\"").Append(Uri.EscapeDataString(script)).Append("\"></script>");
         sb.Append("</body></html>");
         html = sb.ToString();
-        return ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes(html), "text/html", "UTF-8");
+        return CreateExtensionResponse(html, "text/html");
     }
 
+    private static readonly Dictionary<string, (DateTime Stamp, string Text)> RewriteCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>改写扩展资源中的 chrome-extension:// 与根相对资源路径为 CEF 虚拟源绝对地址。</summary>
     private static string RewriteExtensionUrls(string text, string id)
     {
-        if (string.IsNullOrEmpty(text) || text.IndexOf("chrome-extension://", StringComparison.OrdinalIgnoreCase) < 0) return text;
-        return Regex.Replace(text, "chrome-extension://" + Regex.Escape(id) + "/",
-            VirtualOrigin + "/" + id + "/", RegexOptions.IgnoreCase);
+        if (string.IsNullOrEmpty(text)) return text;
+        string baseUrl = VirtualOrigin + "/" + id + "/";
+        if (text.IndexOf("chrome-extension://", StringComparison.OrdinalIgnoreCase) >= 0)
+            text = Regex.Replace(text, "chrome-extension://" + Regex.Escape(id) + "/", baseUrl, RegexOptions.IgnoreCase);
+        // 内容脚本注入的 CSS 与扩展页面常使用根相对路径（如 url(/project-assets/...)），
+        // 在 chrome-extension:// 下指向扩展根目录；改写为同源 __cg_asset 相对地址，
+        // 避免跨源请求触发 LocalNetwork 权限弹窗或 Mixed Content / CORS 拦截。
+        string assetBase = "__cg_asset?extId=" + Uri.EscapeDataString(id) + "&p=";
+        // 仅匹配 CSS 中全局小写的 url(/...)，避免误伤 JS 的 new URL(/regex/)。
+        text = Regex.Replace(text, @"((?<![A-Za-z0-9_-])url\(\s*[""']?)/", m => m.Groups[1].Value + assetBase);
+        text = Regex.Replace(text, @"((?:src|href)\s*=\s*[""'])/", m => m.Groups[1].Value + assetBase, RegexOptions.IgnoreCase);
+        return text;
+    }
+
+    internal static string ReadRewrittenExtensionText(CefExtensionInfo ext, string path, string id)
+    {
+        string raw;
+        try { raw = File.ReadAllText(path, Encoding.UTF8); }
+        catch (Exception ex) { AppLog.Write("CEF-EXT", "读取扩展资源失败：" + ex.Message); return null; }
+        DateTime stamp = File.GetLastWriteTimeUtc(path);
+        lock (Sync)
+        {
+            if (RewriteCache.TryGetValue(path, out var cached) && cached.Stamp == stamp) return cached.Text;
+        }
+        string rewritten = RewriteExtensionUrls(raw, id);
+        lock (Sync)
+        {
+            if (RewriteCache.Count > 120) RewriteCache.Clear();
+            RewriteCache[path] = (stamp, rewritten);
+        }
+        return rewritten;
+    }
+
+    /// <summary>生成带 CORS 头的扩展响应；宿主网页通过 fetch 加载 content_scripts 时必须允许跨域读取。</summary>
+    private static IResourceHandler CreateExtensionResponse(string text, string mime, int status = 200, string statusText = "OK")
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text ?? "");
+        var handler = new ResourceHandler(mime, new MemoryStream(bytes), autoDisposeStream: true, "UTF-8")
+        {
+            StatusCode = status, StatusText = statusText, ResponseLength = bytes.Length
+        };
+        handler.Headers["Access-Control-Allow-Origin"] = "*";
+        handler.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+        handler.Headers["Access-Control-Allow-Headers"] = "*";
+        handler.Headers["Cache-Control"] = "no-store";
+        return handler;
     }
 
     /// <summary>为 chrome-extension:// 或 loopback 虚拟源请求生成资源处理器；HTML 页面自动注入 chrome.* 兼容桥。</summary>
@@ -580,8 +646,11 @@ public static class CefExtensionEngine
                 return BuildBackgroundPage(ext);
             string path = ResolveExtensionPath(ext, relative);
             if (path == null)
+            {
+                AppLog.Write("CEF-EXT", "扩展资源缺失 404 url=" + url + " relative=" + relative);
                 return new ResourceHandler("text/plain", new MemoryStream(), autoDisposeStream: true)
                 { StatusCode = 404, StatusText = "Not Found", ResponseLength = 0 };
+            }
 
             string requester = frame?.Url;
             bool sameExtension = requester != null && (requester.StartsWith("chrome-extension://" + id + "/", StringComparison.OrdinalIgnoreCase) ||
@@ -590,37 +659,36 @@ public static class CefExtensionEngine
                 requester = "chrome-extension://" + Uri.UnescapeDataString(requester.Substring((VirtualOrigin + "/").Length).Split('/')[0]) + "/" +
                     Uri.UnescapeDataString(requester.Substring((VirtualOrigin + "/").Length).Split(new[] { '/' }, 2).ElementAtOrDefault(1) ?? "");
             if (!sameExtension && !IsAllowedOnSite(ext, requester) && !IsWebAccessible(ext, relative))
+            {
+                AppLog.Write("CEF-EXT", "扩展资源拒绝 403 url=" + url + " requester=" + requester);
                 return ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes("Forbidden"), "text/plain", "UTF-8");
+            }
 
             string mime = CefSharp.Cef.GetMimeType(Path.GetExtension(path));
             if (string.Equals(Path.GetExtension(path), ".html", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(Path.GetExtension(path), ".htm", StringComparison.OrdinalIgnoreCase))
             {
-                string html = RewriteExtensionUrls(File.ReadAllText(path, Encoding.UTF8), id);
+                string html = ReadRewrittenExtensionText(ext, path, id) ?? "";
                 string bridge = "<script>" + BuildChromeBridge(ext) + "</script>";
                 if (html.Contains("<head", StringComparison.OrdinalIgnoreCase))
                     html = Regex.Replace(html, "(<head[^>]*>)", m => m.Value + bridge, RegexOptions.IgnoreCase);
                 else html = bridge + html;
-                var handler = ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes(html), "text/html", "UTF-8");
-                if (handler is ResourceHandler htmlHandler) htmlHandler.Headers["Access-Control-Allow-Origin"] = "*";
-                return handler;
+                return CreateExtensionResponse(html, "text/html");
             }
             string extName = Path.GetExtension(path);
             if (string.Equals(extName, ".js", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(extName, ".mjs", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(extName, ".css", StringComparison.OrdinalIgnoreCase))
             {
-                string text = File.ReadAllText(path, Encoding.UTF8);
-                if (text.IndexOf("chrome-extension://", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    text = RewriteExtensionUrls(text, id);
-                    var textHandler = ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes(text), mime, "UTF-8");
-                    if (textHandler is ResourceHandler rewritten) rewritten.Headers["Access-Control-Allow-Origin"] = "*";
-                    return textHandler;
-                }
+                string text = ReadRewrittenExtensionText(ext, path, id);
+                if (text != null) return CreateExtensionResponse(text, mime);
             }
-            var result = ResourceHandler.FromFilePath(path, mime, autoDisposeStream: true);
-            if (result is ResourceHandler fileHandler) fileHandler.Headers["Access-Control-Allow-Origin"] = "*";
+            var bytes = File.ReadAllBytes(path);
+            var result = new ResourceHandler(mime, new MemoryStream(bytes), autoDisposeStream: true)
+            {
+                StatusCode = 200, StatusText = "OK", ResponseLength = bytes.Length
+            };
+            result.Headers["Access-Control-Allow-Origin"] = "*";
             return result;
         }
         catch (Exception ex)
