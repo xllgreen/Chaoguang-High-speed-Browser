@@ -222,4 +222,66 @@ internal static class DownloadManager
         Items.Remove(item);
         _ = SaveAsync();
     }
+
+    // 清空已完成/已取消/失败的历史下载记录，不影响进行中的任务与已落盘文件。
+    public static int ClearCompletedRecords()
+    {
+        int removed = 0;
+        try
+        {
+            foreach (var item in Items.Where(i => i.ProgressVisible == Visibility.Collapsed).ToArray())
+            {
+                Items.Remove(item);
+                removed++;
+            }
+            if (removed > 0) _ = SaveAsync();
+        }
+        catch (Exception ex) { Debug.WriteLine("清空下载记录失败：" + ex); }
+        return removed;
+    }
+
+    // 供扩展 chrome.browsingData.remove({ downloads: true }) 清理下载记录；不删除已落盘文件。
+    public static void ClearHistory()
+    {
+        try
+        {
+            foreach (var item in Items.ToArray())
+            {
+                if (transfers.TryGetValue(item, out var t))
+                {
+                    try { t.Cancelled = true; t.Operation.Cancel(); } catch { }
+                }
+                else
+                {
+                    ParallelDownloader.TryCancel(item);
+                }
+            }
+            Items.Clear();
+            _ = SaveAsync();
+        }
+        catch (Exception ex) { Debug.WriteLine("清除下载记录失败：" + ex); }
+    }
+
+    public static object[] GetHistoryItems(string query, int maxResults)
+    {
+        try
+        {
+            string q = (query ?? "").Trim();
+            return Items.Where(i => string.IsNullOrEmpty(q) ||
+                                    (i.FileName ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                                    (i.Uri ?? "").Contains(q, StringComparison.OrdinalIgnoreCase))
+                .Take(Math.Clamp(maxResults <= 0 ? 100 : maxResults, 1, 1000))
+                .Select(i => (object)new Dictionary<string, object>
+                {
+                    ["id"] = i.GetHashCode(),
+                    ["filename"] = i.FileName ?? "",
+                    ["url"] = i.Uri ?? "",
+                    ["totalBytes"] = i.TotalBytes,
+                    ["bytesReceived"] = i.BytesReceived,
+                    ["state"] = i.Status == "已完成" ? "complete" : i.Status == "已取消" ? "interrupted" : "in_progress",
+                    ["startTime"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                }).ToArray();
+        }
+        catch { return Array.Empty<object>(); }
+    }
 }

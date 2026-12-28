@@ -61,7 +61,174 @@ public sealed partial class MainWindow
     private Border downloadSidebarDim;
     private TranslateTransform downloadSidebarTransform;
     private bool downloadSidebarOpen;
+    private Border sharedSidebarDim;
+    private TranslateTransform historyDrawerTransform;
+    private TranslateTransform aiDrawerTransform;
+    private SidebarKind activeSidebar = SidebarKind.None;
     private StackPanel toastLayer;
+
+    private enum SidebarKind { None, Download, History, Ai }
+
+    // 通用抽屉材质：仅用于已通过 UpdateCefHostBounds 收窄 CEF 宿主的侧边栏，不覆盖网页。
+    private static Brush DrawerBackgroundBrush() =>
+        ResolveThemeBrush("AcrylicBackgroundFillColorDefaultBrush",
+            new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 38)));
+
+    private static Brush DrawerBorderBrush() =>
+        ResolveThemeBrush("ControlStrokeColorDefaultBrush",
+            new SolidColorBrush(Microsoft.UI.Colors.LightGray));
+
+    // Liquid Glass 风格的镜面高光：深色下克制、浅色下更明显，不使用透明窗口材质。
+    private static Brush GlassSheenBrush(byte alpha = 150, bool vertical = false)
+    {
+        bool dark = Current?.RootGrid.ActualTheme == ElementTheme.Dark;
+        byte a = dark ? (byte)Math.Max(28, alpha / 3) : alpha;
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0, 0),
+            EndPoint = vertical ? new Windows.Foundation.Point(0, 1) : new Windows.Foundation.Point(1, 0)
+        };
+        brush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(0, 255, 255, 255), Offset = 0 });
+        brush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(a, 255, 255, 255), Offset = 0.5 });
+        brush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(0, 255, 255, 255), Offset = 1 });
+        return brush;
+    }
+
+    private static FrameworkElement WrapGlassContent(FrameworkElement content, bool drawer = false)
+    {
+        var shell = new Grid();
+        shell.Children.Add(content);
+        shell.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(drawer ? 12 : 16, 0, 16, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = GlassSheenBrush(),
+            IsHitTestVisible = false
+        });
+        if (drawer)
+            shell.Children.Add(new Border
+            {
+                Width = 1,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Background = GlassSheenBrush(120, vertical: true),
+                IsHitTestVisible = false
+            });
+        return shell;
+    }
+
+    // 抽屉滑出动画期间继续保持宿主收窄，等抽屉完全收起再一次性恢复页面宽度，避免网页横向跳动。
+    private bool sidebarClosing;
+    private double reservedSidebarWidth;
+
+    private double ActiveSidebarWidth => sidebarClosing ? reservedSidebarWidth : activeSidebar switch
+    {
+        SidebarKind.Download => downloadSidebarOpen && downloadSidebar != null ? downloadSidebar.ActualWidth : 0,
+        SidebarKind.History => historyLayer?.Visibility == Visibility.Visible && historyDrawer != null ? historyDrawer.ActualWidth : 0,
+        SidebarKind.Ai => aiLayer?.Visibility == Visibility.Visible && aiDrawer != null ? aiDrawer.ActualWidth : 0,
+        _ => 0
+    };
+
+    private void BeginSidebarClose()
+    {
+        reservedSidebarWidth = ActiveSidebarWidth;
+        sidebarClosing = reservedSidebarWidth > 0;
+    }
+
+    private void EndSidebarClose()
+    {
+        sidebarClosing = false;
+        reservedSidebarWidth = 0;
+        UpdateCefHostBounds();
+    }
+
+    private void ResetSidebarCloseState()
+    {
+        sidebarClosing = false;
+        reservedSidebarWidth = 0;
+    }
+
+    private void EnsureSharedSidebarDim()
+    {
+        if (sharedSidebarDim != null) return;
+        sharedSidebarDim = new Border
+        {
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(80, 0, 0, 0)),
+            Visibility = Visibility.Collapsed
+        };
+        Grid.SetRow(sharedSidebarDim, 3);
+        sharedSidebarDim.Tapped += (_, _) => CloseAllSidebars();
+        int insertAt = RootGrid.Children.IndexOf(PageArea);
+        RootGrid.Children.Insert(Math.Max(0, insertAt + 1), sharedSidebarDim);
+    }
+
+    private void CloseAllSidebars()
+    {
+        if (downloadSidebarOpen) CloseDownloadSidebar();
+        if (historyLayer?.Visibility == Visibility.Visible) CloseHistorySidebar();
+        if (aiLayer?.Visibility == Visibility.Visible) CloseAiSidebar();
+    }
+
+    private void CloseOtherSidebars(SidebarKind keep)
+    {
+        if (keep != SidebarKind.Download && downloadSidebarOpen) CloseDownloadSidebar();
+        if (keep != SidebarKind.History && historyLayer?.Visibility == Visibility.Visible) CloseHistorySidebar();
+        if (keep != SidebarKind.Ai && aiLayer?.Visibility == Visibility.Visible) CloseAiSidebar();
+    }
+
+    // 统一弹窗外壳：保持窗口内 XAML ContentDialog，沿用现有快照垫底与 RunAfterDialogCloses 流程。
+    private ContentDialog MakeDialog(string title, FrameworkElement content, double minWidth = 560, double maxContentHeight = 620,
+        string primaryText = null, string secondaryText = null, string closeText = "关闭", bool scrollable = true)
+    {
+        FrameworkElement body = content;
+        if (scrollable && content is not ScrollViewer)
+        {
+            body = new ScrollViewer
+            {
+                Content = content,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = maxContentHeight
+            };
+        }
+        var cardScale = new ScaleTransform { ScaleX = 0.96, ScaleY = 0.96 };
+        var card = new Border
+        {
+            Child = body,
+            Padding = new Thickness(6, 4, 6, 4),
+            CornerRadius = new CornerRadius(8),
+            Background = ResolveThemeBrush("ControlFillColorDefaultBrush",
+                new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 38))),
+            BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush",
+                new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
+            BorderThickness = new Thickness(1),
+            RenderTransform = cardScale,
+            Opacity = 0
+        };
+        card.Loaded += (_, _) =>
+        {
+            try
+            {
+                var sb = new Storyboard();
+                var ease = new BackEase { Amplitude = 0.28, EasingMode = EasingMode.EaseOut };
+                AddTimeline(sb, new DoubleAnimation { From = 0.96, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(280)), EasingFunction = ease }, cardScale, "ScaleX");
+                AddTimeline(sb, new DoubleAnimation { From = 0.96, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(280)), EasingFunction = ease }, cardScale, "ScaleY");
+                AddTimeline(sb, new DoubleAnimation { From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(200)), EnableDependentAnimation = true }, card, "Opacity");
+                sb.Begin();
+            }
+            catch { card.Opacity = 1; cardScale.ScaleX = 1; cardScale.ScaleY = 1; }
+        };
+        return new ContentDialog
+        {
+            XamlRoot = PageArea?.XamlRoot,
+            Title = title,
+            Content = WrapGlassContent(card),
+            MinWidth = minWidth,
+            PrimaryButtonText = primaryText,
+            SecondaryButtonText = secondaryText,
+            CloseButtonText = closeText
+        };
+    }
 
     // 隐私窗口：明显的紫色标题栏 + “隐私模式”徽标 + 顶部 chrome 淡紫染色 + 原生标题栏配色。
     private void ApplyPrivateModeChrome()
@@ -155,19 +322,34 @@ public sealed partial class MainWindow
     private static Brush ResolveThemeBrush(string key, Brush fallback) =>
         Application.Current?.Resources?.TryGetValue(key, out var value) == true && value is Brush brush ? brush : fallback;
 
-    private void AnimateDownloadSidebar(double from, double to, Action onComplete = null)
+    // 导航选中态：浅色沿用原有淡蓝，深色提高对比度而不依赖透明材质。
+    private static Brush SelectedNavBrush(bool active)
+    {
+        if (!active) return new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        bool dark = Current?.RootGrid.ActualTheme == ElementTheme.Dark;
+        return new SolidColorBrush(dark
+            ? Microsoft.UI.ColorHelper.FromArgb(255, 0x2C, 0x4C, 0x7C)
+            : Microsoft.UI.ColorHelper.FromArgb(255, 0xD8, 0xEC, 0xFF));
+    }
+
+    private void AnimateSidebar(TranslateTransform transform, double from, double to, Action onComplete = null)
     {
         try
         {
+            if (transform == null) { onComplete?.Invoke(); return; }
+            // 滑入（to < from）用轻微回弹的弹性曲线，滑出保持平滑，模拟液态玻璃的柔和惯性。
+            bool entering = to < from;
             var storyboard = new Storyboard();
             var animation = new DoubleAnimation
             {
                 From = from,
                 To = to,
-                Duration = new Duration(TimeSpan.FromMilliseconds(220)),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                Duration = new Duration(TimeSpan.FromMilliseconds(entering ? 280 : 210)),
+                EasingFunction = entering
+                    ? new BackEase { Amplitude = 0.22, EasingMode = EasingMode.EaseOut }
+                    : new CubicEase { EasingMode = EasingMode.EaseOut }
             };
-            Storyboard.SetTarget(animation, downloadSidebarTransform);
+            Storyboard.SetTarget(animation, transform);
             Storyboard.SetTargetProperty(animation, "X");
             storyboard.Children.Add(animation);
             if (onComplete != null) storyboard.Completed += (_, _) => onComplete();
@@ -176,12 +358,17 @@ public sealed partial class MainWindow
         catch { onComplete?.Invoke(); }
     }
 
+    private void AnimateDownloadSidebar(double from, double to, Action onComplete = null) =>
+        AnimateSidebar(downloadSidebarTransform, from, to, onComplete);
+
     // 下载中心：从窗口右侧滑出的侧边栏，点击遮罩或“关闭”收起，不阻挡浏览。
     private void ShowDownloadSidebar()
     {
         try
         {
             if (downloadSidebarOpen) { CloseDownloadSidebar(); return; }
+            ResetSidebarCloseState();
+            CloseOtherSidebars(SidebarKind.Download);
             if (downloadSidebarDim == null)
             {
                 downloadSidebarDim = new Border
@@ -235,12 +422,12 @@ public sealed partial class MainWindow
                     Width = width,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Stretch,
-                    Background = ResolveThemeBrush("AcrylicBackgroundFillColorDefaultBrush", new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 32, 32, 38))),
-                    BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush", new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
+                    Background = DrawerBackgroundBrush(),
+                    BorderBrush = DrawerBorderBrush(),
                     BorderThickness = new Thickness(1, 0, 0, 0),
                     RenderTransform = downloadSidebarTransform,
                     Visibility = Visibility.Collapsed,
-                    Child = body
+                    Child = WrapGlassContent(body, drawer: true)
                 };
                 Grid.SetRow(downloadSidebar, 3);
                 RootGrid.Children.Add(downloadSidebar);
@@ -248,7 +435,9 @@ public sealed partial class MainWindow
             downloadSidebar.Visibility = Visibility.Visible;
             downloadSidebarDim.Visibility = Visibility.Visible;
             downloadSidebarOpen = true;
+            activeSidebar = SidebarKind.Download;
             AnimateDownloadSidebar(420, 0);
+            UpdateCefHostBounds();
         }
         catch (Exception ex) { Status.Text = "打开下载侧边栏失败：" + ex.Message; }
     }
@@ -256,7 +445,10 @@ public sealed partial class MainWindow
     private void CloseDownloadSidebar()
     {
         if (!downloadSidebarOpen || downloadSidebar == null) return;
+        BeginSidebarClose();
         downloadSidebarOpen = false;
+        if (activeSidebar == SidebarKind.Download) activeSidebar = SidebarKind.None;
+        UpdateCefHostBounds();
         AnimateDownloadSidebar(downloadSidebarTransform?.X ?? 0, 420, () =>
         {
             try
@@ -265,6 +457,7 @@ public sealed partial class MainWindow
                 if (downloadSidebarDim != null) downloadSidebarDim.Visibility = Visibility.Collapsed;
             }
             catch { }
+            EndSidebarClose();
         });
     }
 

@@ -15,8 +15,8 @@
 [Setup]
 AppId={{79BFA3F5-17D4-4F85-8519-E69717123DB8}
 AppName=晁光高速浏览器
-AppVersion=2.0.1
-AppVerName=晁光高速浏览器 2.0.1 (Annual)
+AppVersion=3.0.0
+AppVerName=晁光高速浏览器 3.0.0 (lithium)
 AppPublisher=Linwang
 AppPublisherURL=https://blog.medicalstu.cn
 AppSupportURL=https://github.com/xllgreen/Chaoguang-High-speed-Browser/issues
@@ -25,7 +25,7 @@ DefaultDirName={autopf}\ChaoguangHighSpeedBrowser
 DefaultGroupName=晁光高速浏览器
 DisableProgramGroupPage=yes
 OutputDir=..\bin\InstallerOutput
-OutputBaseFilename=ChaoguangBrowser-Setup-2.0.1
+OutputBaseFilename=ChaoguangBrowser-Setup-3.0.0
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible

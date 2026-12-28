@@ -180,10 +180,10 @@ public sealed partial class MainWindow
 
     private string AiProviderName(string id) => AiChatStore.GetProvider(id)?.Name ?? "已删除的接口";
 
-    // 侧边栏明暗配色：跟随应用 / 系统主题（RootGrid.ActualTheme），但用不透明实底保证与网页的对比。
+    // 侧边栏明暗配色：跟随应用 / 系统主题（RootGrid.ActualTheme），与下载/历史抽屉共用统一材质与不透明 fallback。
     private bool AiIsDark => RootGrid != null && RootGrid.ActualTheme == Microsoft.UI.Xaml.ElementTheme.Dark;
-    private SolidColorBrush AiDrawerBg() => new(AiIsDark ? Windows.UI.Color.FromArgb(255, 0x20, 0x20, 0x20) : Windows.UI.Color.FromArgb(255, 0xF4, 0xF4, 0xF5));
-    private SolidColorBrush AiDrawerBorder() => new(AiIsDark ? Windows.UI.Color.FromArgb(255, 0x3A, 0x3A, 0x3A) : Windows.UI.Color.FromArgb(255, 0xD2, 0xD2, 0xD6));
+    private Brush AiDrawerBg() => DrawerBackgroundBrush();
+    private Brush AiDrawerBorder() => DrawerBorderBrush();
     private SolidColorBrush AiAssistantBg() => new(AiIsDark ? Windows.UI.Color.FromArgb(255, 0x2D, 0x2D, 0x2D) : Windows.UI.Color.FromArgb(255, 0xE9, 0xE9, 0xEB));
     private SolidColorBrush AiAssistantFg() => new(AiIsDark ? Microsoft.UI.Colors.White : Windows.UI.Color.FromArgb(255, 0x1B, 0x1B, 0x1F));
 
@@ -363,21 +363,44 @@ public sealed partial class MainWindow
         {
             if (aiLayer == null) EnsureAiLayer();
             bool show = aiLayer.Visibility != Visibility.Visible;
-            aiLayer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-            if (show)
-            {
-                AiEnsureMigrated();
-                AiApplyChromeTheme();
-                AiSyncSelectors();
-                if (activeConv == null) EnsureActiveConversation();
-                AiRenderConversation();
-                aiInput?.Focus(FocusState.Programmatic);
-            }
+            if (!show) { CloseAiSidebar(); return; }
+            ResetSidebarCloseState();
+            CloseOtherSidebars(SidebarKind.Ai);
+            EnsureSharedSidebarDim();
+            aiLayer.Visibility = Visibility.Visible;
+            sharedSidebarDim.Visibility = Visibility.Visible;
+            activeSidebar = SidebarKind.Ai;
+            AnimateSidebar(aiDrawerTransform, 360, 0);
+            UpdateCefHostBounds();
+            AiEnsureMigrated();
+            AiApplyChromeTheme();
+            AiSyncSelectors();
+            if (activeConv == null) EnsureActiveConversation();
+            AiRenderConversation();
+            aiInput?.Focus(FocusState.Programmatic);
         }
         catch (Exception ex) { Status.Text = "打开 AI 助手失败：" + ex.Message; }
     }
 
-    // 侧边栏底色 / 边框跟随应用明暗（RootGrid.ActualTheme），但始终用不透明实底，避免透出网页导致对比不足。
+    private void CloseAiSidebar()
+    {
+        if (aiLayer == null || aiLayer.Visibility != Visibility.Visible) return;
+        BeginSidebarClose();
+        if (activeSidebar == SidebarKind.Ai) activeSidebar = SidebarKind.None;
+        UpdateCefHostBounds();
+        AnimateSidebar(aiDrawerTransform, aiDrawerTransform?.X ?? 0, 360, () =>
+        {
+            try
+            {
+                aiLayer.Visibility = Visibility.Collapsed;
+                if (sharedSidebarDim != null) sharedSidebarDim.Visibility = Visibility.Collapsed;
+            }
+            catch { }
+            EndSidebarClose();
+        });
+    }
+
+    // 侧边栏底色 / 边框跟随应用明暗（RootGrid.ActualTheme），沿用与其它抽屉一致的材质。
     private void AiApplyChromeTheme()
     {
         if (aiDrawer == null) return;
@@ -635,7 +658,7 @@ public sealed partial class MainWindow
         var closeBtn = MakeAiIconButton("\uE711", "关闭", new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xE5, 0x48, 0x4D)));
         newBtn.Click += (_, _) => AiNewConversation();
         histBtn.Click += async (_, _) => await ShowAiHistoryAsync();
-        closeBtn.Click += (_, _) => aiLayer.Visibility = Visibility.Collapsed;
+        closeBtn.Click += (_, _) => CloseAiSidebar();
 
         var headerBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         headerBtns.Children.Add(newBtn);
@@ -707,8 +730,8 @@ public sealed partial class MainWindow
         root.Children.Add(scroll);
         root.Children.Add(inputGrid);
 
-        // 不透明实底 + 跟随应用 / 系统明暗：不再强制 RequestedTheme=Dark，内部控件继承 RootGrid 的明暗；
-        // 仅用不透明底色与边框保证面板与网页内容之间有足够对比，不会透出网页发灰。
+        // 与下载 / 历史抽屉共用统一材质；CEF 宿主会按抽屉宽度收窄，不会透出网页发灰。
+        aiDrawerTransform = new TranslateTransform { X = 360 };
         aiDrawer = new Border
         {
             Width = 360,
@@ -716,7 +739,8 @@ public sealed partial class MainWindow
             Background = AiDrawerBg(),
             BorderBrush = AiDrawerBorder(),
             BorderThickness = new Thickness(1, 0, 0, 0),
-            Child = root
+            RenderTransform = aiDrawerTransform,
+            Child = WrapGlassContent(root, drawer: true)
         };
 
         // 覆盖在网页区域（RootGrid 第 3 行）右侧；层本身无背景，空白处点击穿透，不阻挡浏览。

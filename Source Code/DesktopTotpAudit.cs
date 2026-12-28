@@ -169,13 +169,7 @@ public sealed partial class MainWindow
         root.Children.Add(auditBtn);
         root.Children.Add(auditResult);
 
-        var dlg = new ContentDialog
-        {
-            XamlRoot = PageArea.XamlRoot,
-            Title = "验证器（TOTP）与安全审计",
-            Content = new ScrollViewer { Content = root, MaxHeight = 560, Width = 540 },
-            CloseButtonText = "关闭"
-        };
+        var dlg = MakeDialog("验证器（TOTP）与安全审计", root, 560, 560);
         await dlg.ShowAsync();
     }
 }

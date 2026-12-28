@@ -179,8 +179,9 @@ public partial class App : Application
             }
             window = new MainWindow();
             CurrentWindowHandle = WinRT.Interop.WindowNative.GetWindowHandle(window);
-            window.Activate();
+            // 先居中再激活，避免窗口以默认尺寸/位置先亮一帧再跳动。
             CenterWindow();
+            window.Activate();
             // WinUI 首次布局完成后再校准一次，避免默认尺寸/位置覆盖居中设置。
             window.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {

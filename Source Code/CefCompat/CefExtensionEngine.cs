@@ -251,6 +251,8 @@ public static class CefExtensionEngine
     private static readonly List<CefExtensionInfo> Loaded = new();
     private static readonly Dictionary<string, Regex> PatternCache = new();
     private static readonly Dictionary<string, (DateTime Stamp, string Text)> TextCache = new();
+    private static readonly Dictionary<string, string> BridgeInitCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> DocumentScriptCache = new(StringComparer.Ordinal);
     private static DateTime lastLoadUtc = DateTime.MinValue;
 
     public static IReadOnlyList<CefExtensionInfo> Extensions
@@ -258,7 +260,22 @@ public static class CefExtensionEngine
         get { EnsureLoaded(force: false); lock (Sync) return Loaded.ToList(); }
     }
 
-    public static void Invalidate() { lock (Sync) { Loaded.Clear(); lastLoadUtc = DateTime.MinValue; } }
+    public static void Invalidate()
+    {
+        lock (Sync)
+        {
+            Loaded.Clear();
+            lastLoadUtc = DateTime.MinValue;
+            BridgeInitCache.Clear();
+            DocumentScriptCache.Clear();
+        }
+    }
+
+    /// <summary>站点访问范围或单击临时授权变化时调用，丢弃按 URL 缓存的文档注入脚本。</summary>
+    public static void InvalidateDocumentScripts()
+    {
+        lock (Sync) DocumentScriptCache.Clear();
+    }
 
     public static CefExtensionInfo Find(string id) => Extensions.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
 
@@ -350,13 +367,18 @@ public static class CefExtensionEngine
         return MainWindow.Current.IsCefExtensionAllowedOnSite(ext.Id, url);
     }
 
-    /// <summary>判断扩展的 host_permissions 是否允许访问目标地址（用于后台页跨源 fetch 转发）。</summary>
+
+    /// <summary>判断扩展的 host_permissions（及 MV2 写在 permissions 中的 host pattern）是否允许访问目标地址。</summary>
     public static bool MatchesHostPermission(CefExtensionInfo ext, string url)
     {
         if (ext == null || !ext.Enabled || string.IsNullOrWhiteSpace(url)) return false;
         foreach (var pattern in ext.HostPermissions)
-            if (MatchPattern(pattern, url)) return true;
-        return ext.Permissions.Any(p => p == "<all_urls>");
+            if (MatchPattern(pattern, url) && CefExtensionRuntime.IsPermissionGranted(ext.Id, pattern)) return true;
+        // MV2 扩展的 host 权限声明在 permissions 中（如 *://*/*），Edge 对其与 MV3 host_permissions 同等授权。
+        foreach (var pattern in ext.Permissions)
+            if (MatchPattern(pattern, url) && CefExtensionRuntime.IsPermissionGranted(ext.Id, pattern)) return true;
+        if (ext.Permissions.Any(p => p == "<all_urls>") && CefExtensionRuntime.IsPermissionGranted(ext.Id, "<all_urls>")) return true;
+        return false;
     }
 
     private static bool ScriptMatches(CefContentScript cs, string url)
@@ -413,13 +435,24 @@ public static class CefExtensionEngine
         return BridgeFactoryScript + "\n" + make;
     }
 
-    private static string BuildBridgeInitializer(CefExtensionInfo ext, bool background, bool assignWindowChrome) =>
-        "window.__cgBridgeFactory(" + JsonSerializer.Serialize(ext.Id) + ", " +
-        JsonSerializer.Serialize(background ? "background" : "content") + ", " +
-        JsonSerializer.Serialize(ext.ManifestVersion) + ", " +
-        JsonSerializer.Serialize(ext.BridgeManifestJson ?? ext.ManifestJson) + ", " +
-        JsonSerializer.Serialize(VirtualOrigin) + ");" +
-        (assignWindowChrome ? "\nwindow.chrome = window.__cgExtBridges[" + JsonSerializer.Serialize(ext.Id) + "];" : "");
+    private static string BuildBridgeInitializer(CefExtensionInfo ext, bool background, bool assignWindowChrome)
+    {
+        string key = ext.Id + "|" + (background ? "bg" : "cs") + "|" + (assignWindowChrome ? "1" : "0");
+        lock (Sync)
+            if (BridgeInitCache.TryGetValue(key, out var cached)) return cached;
+        string script = "window.__cgBridgeFactory(" + JsonSerializer.Serialize(ext.Id) + ", " +
+            JsonSerializer.Serialize(background ? "background" : "content") + ", " +
+            JsonSerializer.Serialize(ext.ManifestVersion) + ", " +
+            JsonSerializer.Serialize(ext.BridgeManifestJson ?? ext.ManifestJson) + ", " +
+            JsonSerializer.Serialize(VirtualOrigin) + ");" +
+            (assignWindowChrome ? "\nwindow.chrome = window.__cgExtBridges[" + JsonSerializer.Serialize(ext.Id) + "];" : "");
+        lock (Sync)
+        {
+            if (BridgeInitCache.Count > 200) BridgeInitCache.Clear();
+            BridgeInitCache[key] = script;
+        }
+        return script;
+    }
 
     private static bool TryGetExtensionPage(string url, out CefExtensionInfo ext)
     {
@@ -440,10 +473,14 @@ public static class CefExtensionEngine
     }
 
     /// <summary>为指定文档生成 chrome.* 桥与所有匹配的 content_scripts 注入脚本（按扩展隔离 chrome 对象）。</summary>
-    public static string BuildDocumentScript(string frameUrl, bool isMainFrame)
+    public static string BuildDocumentScript(string frameUrl, bool isMainFrame, string tabUrl = null)
     {
         EnsureLoaded(false);
         if (string.IsNullOrWhiteSpace(frameUrl) || frameUrl == "about:blank") return "";
+        string cacheKey = (tabUrl ?? frameUrl) + "\n" + frameUrl + "\n" + (isMainFrame ? "1" : "0");
+        lock (Sync)
+            if (DocumentScriptCache.TryGetValue(cacheKey, out var cached)) return cached;
+
         var sb = new StringBuilder();
         sb.AppendLine(BridgeFactoryScript);
 
@@ -452,13 +489,15 @@ public static class CefExtensionEngine
         if (TryGetExtensionPage(frameUrl, out var pageExt))
         {
             sb.AppendLine(BuildBridgeInitializer(pageExt, background: false, assignWindowChrome: true));
-            return sb.ToString();
+            return CacheDocumentScript(cacheKey, sb.ToString());
         }
 
-        var allowed = Extensions.Where(ext => IsAllowedOnSite(ext, frameUrl)).ToList();
+        // Edge 的站点访问范围针对整张标签页，iframe 中的子资源/内容脚本跟随主页面授权。
+        string pageForAccess = isMainFrame ? frameUrl : (tabUrl ?? frameUrl);
+        var allowed = Extensions.Where(ext => IsAllowedOnSite(ext, pageForAccess)).ToList();
         foreach (var ext in allowed)
         {
-            sb.AppendLine(BuildBridgeInitializer(ext, background: false, assignWindowChrome: false));
+            var blocks = new List<string>();
             string bridgeArg = "window.__cgExtBridges[" + JsonSerializer.Serialize(ext.Id) + "]";
             foreach (var cs in ext.ContentScripts)
             {
@@ -469,40 +508,54 @@ public static class CefExtensionEngine
                     string text = ReadExtensionText(ext, css);
                     if (string.IsNullOrEmpty(text)) continue;
                     text = RewriteExtensionUrls(text, ext.Id);
-                    sb.AppendLine("(function(){try{var __s=document.createElement('style');__s.textContent=" +
+                    blocks.Add("(function(){try{var __s=document.createElement('style');__s.textContent=" +
                         JsonSerializer.Serialize(text) + ";(document.head||document.documentElement).appendChild(__s);}catch(e){}})();");
                 }
                 foreach (var js in cs.Js)
                 {
-                    // 直接同步注入（隔离函数作用域），避免异步 fetch + eval 改变扩展脚本的执行时序，
-                    // 否则万象星核的 pageReady 生命周期与卡牌挂载会失败并导致页面空白。
                     string code = ReadExtensionText(ext, js);
                     if (string.IsNullOrEmpty(code)) continue;
+                    // 直接以内联 IIFE 注入，不使用 eval：严格 CSP（script-src 无 unsafe-eval）的网站
+                    // 会拒绝 eval，导致扩展脚本整体失效；内联函数与 Edge 的 content_scripts 行为一致。
                     string runner = "(function(chrome){var __prevChrome=window.chrome;window.chrome=chrome;try{" + code +
                         "\n}catch(e){try{console.warn('扩展脚本 " + JsonSerializer.Serialize(ext.Name + "/" + js) +
                         " 执行失败:',e);}catch(_){}}finally{window.chrome=__prevChrome;}})(" + bridgeArg + ");";
-                    string runnerJson = JsonSerializer.Serialize(runner);
                     if (string.Equals(cs.RunAt, "document_start", StringComparison.OrdinalIgnoreCase))
                     {
-                        sb.AppendLine("eval(" + runnerJson + ");");
+                        blocks.Add(runner);
                     }
                     else if (string.Equals(cs.RunAt, "document_end", StringComparison.OrdinalIgnoreCase))
                     {
-                        sb.AppendLine("(function(){if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',function(){eval(" +
-                            runnerJson + ");},{once:true});}else{eval(" + runnerJson + ");}})();");
+                        blocks.Add("(function(){function __r(){" + runner +
+                            "}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__r,{once:true});}else{__r();}})();");
                     }
                     else
                     {
-                        sb.AppendLine("(function(){function __r(){eval(" + runnerJson + ");}" +
-                            "if(document.readyState==='complete'||document.readyState==='interactive'){setTimeout(__r,0);}" +
-                            "else{document.addEventListener('DOMContentLoaded',function(){setTimeout(__r,0);},{once:true});}})();");
+                        blocks.Add("(function(){function __r(){" + runner +
+                            "}function __s(){setTimeout(__r,0);}" +
+                            "if(document.readyState==='complete'||document.readyState==='interactive'){__s();}" +
+                            "else{document.addEventListener('DOMContentLoaded',__s,{once:true});}})();");
                     }
                 }
             }
+            // 只为在本 frame 真正有 content_scripts 的扩展创建桥实例，避免多 iframe 页面重复注入无关扩展数据。
+            if (blocks.Count == 0) continue;
+            sb.AppendLine(BuildBridgeInitializer(ext, background: false, assignWindowChrome: false));
+            foreach (var block in blocks) sb.AppendLine(block);
         }
         // 网页主世界不暴露任何扩展的 window.chrome，content_scripts 仅通过各自闭包参数访问隔离实例，
         // 避免内置扩展动态注入的页面脚本借用其它扩展的 chrome.runtime.id 并污染其消息通道。
-        return sb.ToString();
+        return CacheDocumentScript(cacheKey, sb.ToString());
+    }
+
+    private static string CacheDocumentScript(string key, string script)
+    {
+        lock (Sync)
+        {
+            if (DocumentScriptCache.Count > 128) DocumentScriptCache.Clear();
+            DocumentScriptCache[key] = script;
+        }
+        return script;
     }
 
     internal static string ReadExtensionText(CefExtensionInfo ext, string relative)
@@ -629,7 +682,7 @@ public static class CefExtensionEngine
     }
 
     /// <summary>为 chrome-extension:// 或 loopback 虚拟源请求生成资源处理器；HTML 页面自动注入 chrome.* 兼容桥。</summary>
-    public static IResourceHandler CreateResourceHandler(IFrame frame, string url)
+    public static IResourceHandler CreateResourceHandler(IFrame frame, string url, string tabUrl = null)
     {
         try
         {
@@ -658,7 +711,10 @@ public static class CefExtensionEngine
             if (requester != null && requester.StartsWith(VirtualOrigin + "/", StringComparison.OrdinalIgnoreCase))
                 requester = "chrome-extension://" + Uri.UnescapeDataString(requester.Substring((VirtualOrigin + "/").Length).Split('/')[0]) + "/" +
                     Uri.UnescapeDataString(requester.Substring((VirtualOrigin + "/").Length).Split(new[] { '/' }, 2).ElementAtOrDefault(1) ?? "");
-            if (!sameExtension && !IsAllowedOnSite(ext, requester) && !IsWebAccessible(ext, relative))
+            // 内容脚本通过 __cg_asset 加载扩展资源时，requester 可能是第三方 iframe，
+            // 站点授权应按整张标签页的主页面判定；只有 web_accessible_resources 才放宽到任意站点。
+            string accessContext = tabUrl ?? requester;
+            if (!sameExtension && !IsAllowedOnSite(ext, accessContext) && !IsWebAccessible(ext, relative))
             {
                 AppLog.Write("CEF-EXT", "扩展资源拒绝 403 url=" + url + " requester=" + requester);
                 return ResourceHandler.FromByteArray(Encoding.UTF8.GetBytes("Forbidden"), "text/plain", "UTF-8");

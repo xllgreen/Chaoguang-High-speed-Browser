@@ -102,7 +102,7 @@ Start-Sleep -Seconds 6
 
 try {
     $vi = (Get-Item $exe).VersionInfo
-    Check 'version-2.0.1' ($vi.ProductVersion -like '2.0.1*' -or $vi.FileVersion -like '2.0.1*') ("ProductVersion=$($vi.ProductVersion) FileVersion=$($vi.FileVersion)")
+    Check 'version-3.0.0' ($vi.ProductVersion -like '3.0.0*' -or $vi.FileVersion -like '3.0.0*') ("ProductVersion=$($vi.ProductVersion) FileVersion=$($vi.FileVersion)")
     $outDir = Split-Path -Parent $exe
     Check 'cef-native-bundled' ((Test-Path (Join-Path $outDir 'libcef.dll')) -and (Test-Path (Join-Path $outDir 'CefSharp.BrowserSubprocess.exe'))) 'libcef.dll + BrowserSubprocess'
     $csprojText = Get-Content (Join-Path $root 'Chaoguang.Desktop.csproj') -Raw

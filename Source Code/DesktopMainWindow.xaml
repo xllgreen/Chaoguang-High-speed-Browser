@@ -1,6 +1,16 @@
 ﻿<Window x:Class="Chaoguang.Desktop.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:Microsoft.UI.Xaml.Controls" Title="晁光高速浏览器 Chaoguang High Speed Browser">
   <Grid x:Name="RootGrid" RowDefinitions="Auto,Auto,Auto,*" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
     <Grid.Resources>
+      <!-- 统一的轻量指针反馈：只覆盖资源笔刷，不替换 Button 模板，保持 UIA 可视化树不变 -->
+      <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{ThemeResource ControlFillColorSecondary}" />
+      <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{ThemeResource ControlFillColorTertiary}" />
+      <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="{ThemeResource TextFillColorPrimary}" />
+      <SolidColorBrush x:Key="ButtonForegroundPressed" Color="{ThemeResource TextFillColorPrimary}" />
+      <LinearGradientBrush x:Key="GlassSheenBrush" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="#00FFFFFF" Offset="0" />
+        <GradientStop Color="#66FFFFFF" Offset="0.5" />
+        <GradientStop Color="#00FFFFFF" Offset="1" />
+      </LinearGradientBrush>
       <Style x:Key="ToolbarIconButton" TargetType="Button">
         <Setter Property="Width" Value="36" />
         <Setter Property="Height" Value="36" />
@@ -53,7 +63,7 @@
             <Button x:Name="SiteInfoButton" Click="SiteInfo_Click" Background="Transparent" BorderThickness="0" Padding="0" Width="30" Height="30" VerticalAlignment="Center" AutomationProperties.Name="站点信息" ToolTipService.ToolTip="站点信息">
               <FontIcon x:Name="SiteInfoIcon" Glyph="&#xE721;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </Button>
-            <TextBox x:Name="Address" Grid.Column="1" PlaceholderText="输入网址或搜索词（Ctrl+L）" AutomationProperties.Name="地址栏" KeyDown="Address_KeyDown" Background="Transparent" BorderThickness="0" Padding="8,7,4,7" MinHeight="0" VerticalAlignment="Center" VerticalContentAlignment="Center" FontSize="13" />
+            <TextBox x:Name="Address" Grid.Column="1" PlaceholderText="输入网址或搜索词（Ctrl+L）" AutomationProperties.Name="地址栏" KeyDown="Address_KeyDown" GotFocus="Address_GotFocus" LostFocus="Address_LostFocus" Background="Transparent" BorderThickness="0" Padding="8,7,4,7" MinHeight="0" VerticalAlignment="Center" VerticalContentAlignment="Center" FontSize="13" />
             <Button x:Name="AddressGoButton" Grid.Column="2" Click="Go_Click" Background="Transparent" BorderThickness="0" Padding="0" Width="28" Height="30" VerticalAlignment="Center" AutomationProperties.Name="前往" ToolTipService.ToolTip="前往 (Enter)">
               <FontIcon Glyph="&#xE8AD;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </Button>
@@ -108,7 +118,16 @@
       </ScrollViewer>
     </StackPanel>
 
-    <Grid x:Name="PageArea" Grid.Row="3" />
+    <Grid x:Name="PageArea" Grid.Row="3">
+      <!-- 启动占位层：CEF 宿主就绪前提供与主题一致的浅色/深灰品牌底，避免初始黑屏 -->
+      <Grid x:Name="LoadingPlaceholder" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+          <Image x:Name="LoadingLogo" Width="56" Height="56" HorizontalAlignment="Center" />
+          <TextBlock Text="晁光高速浏览器" AutomationProperties.Name="启动加载中" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" Opacity="0.85" />
+          <ProgressRing IsActive="True" Width="28" Height="28" HorizontalAlignment="Center" />
+        </StackPanel>
+      </Grid>
+    </Grid>
 
     <Border x:Name="FindBar" Grid.Row="3" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,10,18,0" Visibility="Collapsed" Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="8" Width="400">
       <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto">
@@ -118,16 +137,26 @@
         <Button Grid.Column="3" Style="{StaticResource ToolbarIconButton}" Click="FindPrev_Click" AutomationProperties.Name="上一个匹配" ToolTipService.ToolTip="上一个 (Shift+Enter)"><FontIcon Glyph="&#xE70E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
         <Button Grid.Column="4" Style="{StaticResource ToolbarIconButton}" Click="FindNext_Click" AutomationProperties.Name="下一个匹配" ToolTipService.ToolTip="下一个 (Enter)"><FontIcon Glyph="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
         <Button Grid.Column="5" Style="{StaticResource ToolbarIconButton}" Click="FindClose_Click" AutomationProperties.Name="关闭查找条" ToolTipService.ToolTip="关闭 (Esc)"><FontIcon Glyph="&#xE711;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" /></Button>
+        <Border Grid.ColumnSpan="6" Height="1" VerticalAlignment="Top" Margin="8,0,8,0" Background="{StaticResource GlassSheenBrush}" IsHitTestVisible="False" />
       </Grid>
     </Border>
 
     <Border x:Name="ToastBorder" Grid.Row="0" Grid.RowSpan="4" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,28" Visibility="Collapsed" Background="{ThemeResource ControlFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10" Padding="14,8" MaxWidth="520" IsHitTestVisible="False">
-      <TextBlock x:Name="ToastText" FontSize="13" TextWrapping="Wrap" AutomationProperties.Name="状态提示" />
+      <Border.RenderTransform>
+        <TranslateTransform x:Name="ToastTransform" Y="10" />
+      </Border.RenderTransform>
+      <Grid>
+        <TextBlock x:Name="ToastText" FontSize="13" TextWrapping="Wrap" AutomationProperties.Name="状态提示" />
+        <Border Height="1" VerticalAlignment="Top" Margin="8,0,8,0" Background="{StaticResource GlassSheenBrush}" IsHitTestVisible="False" />
+      </Grid>
     </Border>
 
     <Grid x:Name="SuggestLayer" Grid.Row="0" Grid.RowSpan="4" Visibility="Collapsed">
       <Border x:Name="SuggestCard" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="4" MaxHeight="380" Width="460">
-        <ListView x:Name="SuggestList" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="Suggest_ItemClick" MaxHeight="360" />
+        <Grid>
+          <ListView x:Name="SuggestList" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="Suggest_ItemClick" MaxHeight="360" />
+          <Border Height="1" VerticalAlignment="Top" Margin="6,0,6,0" Background="{StaticResource GlassSheenBrush}" IsHitTestVisible="False" />
+        </Grid>
       </Border>
     </Grid>
   </Grid>

@@ -23,7 +23,7 @@ public sealed class CoreWebView2
     private readonly CoreWebView2CookieManager cookieManager;
     private readonly CoreWebView2Profile profile;
     private string title = "";
-    private string currentUrl = "about:blank";
+    private volatile string currentUrl = "about:blank";
     private bool muted;
     private bool containsFullScreenElement;
     private readonly object navSync = new();
@@ -491,7 +491,8 @@ public sealed class CoreWebView2
                 try { assetQuery = System.Web.HttpUtility.ParseQueryString(new Uri(url).Query); } catch { }
                 string assetExtId = assetQuery["extId"] ?? "";
                 string assetPath = assetQuery["p"] ?? "";
-                var assetHandler = CefExtensionEngine.CreateResourceHandler(frame, "chrome-extension://" + assetExtId + "/" + assetPath);
+                var assetHandler = CefExtensionEngine.CreateResourceHandler(frame,
+                    "chrome-extension://" + assetExtId + "/" + assetPath, owner.currentUrl);
                 if (assetHandler is CefSharp.ResourceHandler corsHandler)
                 {
                     corsHandler.Headers["Access-Control-Allow-Origin"] = "*";
@@ -503,7 +504,8 @@ public sealed class CoreWebView2
             // 统一在主浏览器 RequestHandler 中接管扩展资源，确保后台页、popup、选项页与 chrome.runtime.getURL 可用。
             if (CefExtensionEngine.TryParseVirtualUrl(url, out var extId, out var relative))
             {
-                var extHandler = CefExtensionEngine.CreateResourceHandler(frame, "chrome-extension://" + extId + "/" + relative);
+                var extHandler = CefExtensionEngine.CreateResourceHandler(frame,
+                    "chrome-extension://" + extId + "/" + relative, owner.currentUrl);
                 // 宿主网页通过 fetch 按需加载 content_scripts，虚拟源响应必须带 CORS 头，否则会被同源策略拦截。
                 if (extHandler is CefSharp.ResourceHandler corsHandler)
                 {
@@ -534,7 +536,7 @@ public sealed class CoreWebView2
                     url.StartsWith(CefExtensionEngine.VirtualOrigin + "/", StringComparison.OrdinalIgnoreCase))
                     return CefReturnValue.Continue;
                 string resourceType = request.ResourceType.ToString();
-                var dnr = CefExtensionRuntime.EvaluateRequestEx(url, request.Method, resourceType, requestInitiator);
+                var dnr = CefExtensionRuntime.EvaluateRequestEx(url, request.Method, resourceType, requestInitiator, owner.currentUrl);
                 if (dnr.Block)
                 {
                     if (Trace) AppLog.Write("CEF-REQ", "BLOCK-EXT " + url);
@@ -583,7 +585,7 @@ public sealed class CoreWebView2
                         request.Headers = headers;
                     }
                 }
-                CefExtensionRuntime.NotifyWebRequest("onBeforeRequest", url, request.Method, resourceType, 0, null);
+                CefExtensionRuntime.NotifyWebRequest("onBeforeRequest", url, request.Method, resourceType, 0, null, owner.currentUrl);
                 if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https"))
                 {
                     if (AdBlocker.Enabled && AdBlocker.ShouldBlock(uri, out bool tracker) && !MainWindow.Current?.IsAdBlockExceptionForCef(uri.Host) == true)
@@ -623,8 +625,8 @@ public sealed class CoreWebView2
                 string url = request?.Url;
                 string resourceType = request?.ResourceType.ToString() ?? "";
                 int status = response?.StatusCode != null ? (int)response.StatusCode : 0;
-                CefExtensionRuntime.NotifyWebRequest("onHeadersReceived", url, request?.Method, resourceType, status, null);
-                var mods = CefExtensionRuntime.GetResponseHeaderMods(url, resourceType);
+                CefExtensionRuntime.NotifyWebRequest("onHeadersReceived", url, request?.Method, resourceType, status, null, owner.currentUrl);
+                var mods = CefExtensionRuntime.GetResponseHeaderMods(url, resourceType, owner.currentUrl);
                 if (mods.Count > 0 && response != null)
                 {
                     var headers = response.Headers;
@@ -648,9 +650,9 @@ public sealed class CoreWebView2
                 string resourceType = request?.ResourceType.ToString() ?? "";
                 int code = response?.StatusCode != null ? (int)response.StatusCode : 0;
                 if (status == UrlRequestStatus.Success)
-                    CefExtensionRuntime.NotifyWebRequest("onCompleted", url, request?.Method, resourceType, code, null);
+                    CefExtensionRuntime.NotifyWebRequest("onCompleted", url, request?.Method, resourceType, code, null, owner.currentUrl);
                 else
-                    CefExtensionRuntime.NotifyWebRequest("onErrorOccurred", url, request?.Method, resourceType, code, status.ToString());
+                    CefExtensionRuntime.NotifyWebRequest("onErrorOccurred", url, request?.Method, resourceType, code, status.ToString(), owner.currentUrl);
             }
             catch { }
         }
@@ -662,16 +664,22 @@ public sealed class CoreWebView2
         public CefDisplayHandler(CoreWebView2 owner) => this.owner = owner;
         protected override void OnAddressChanged(IWebBrowser chromiumWebBrowser, AddressChangedEventArgs args)
         {
+            // 替换 DisplayHandler 后 CefSharp 内置的 AddressChanged/TitleChanged 事件不再触发，
+            // 必须在这里显式转发，否则标签页 URL/标题缓存停留在 about:blank，
+            // chrome.tabs.query/getCurrent 等扩展 API 会拿到错误地址。
+            base.OnAddressChanged(chromiumWebBrowser, args);
             owner.currentUrl = UnmapVirtualUrl(args.Address) ?? args.Address ?? owner.currentUrl;
             Dispatch(() => owner.SourceChanged?.Invoke(owner, null));
         }
         protected override void OnTitleChanged(IWebBrowser chromiumWebBrowser, TitleChangedEventArgs args)
         {
+            base.OnTitleChanged(chromiumWebBrowser, args);
             owner.title = args.Title ?? "";
             Dispatch(() => owner.DocumentTitleChanged?.Invoke(owner, null));
         }
         protected override void OnFullscreenModeChange(IWebBrowser chromiumWebBrowser, IBrowser browser, bool fullscreen)
         {
+            base.OnFullscreenModeChange(chromiumWebBrowser, browser, fullscreen);
             owner.containsFullScreenElement = fullscreen;
             Dispatch(() => owner.ContainsFullScreenElementChanged?.Invoke(owner, null));
         }
@@ -859,10 +867,11 @@ public sealed class CoreWebView2
         {
             try
             {
-                string extScript = CefExtensionEngine.BuildDocumentScript(frame.Url, frame.IsMain);
+                string tabUrl = browser?.MainFrame?.Url ?? owner.currentUrl;
+                string extScript = CefExtensionEngine.BuildDocumentScript(frame.Url, frame.IsMain, tabUrl);
                 if (!string.IsNullOrWhiteSpace(extScript))
                 {
-                    AppLog.Write("CEF-EXT", "注入文档脚本 url=" + frame.Url + " len=" + extScript.Length);
+                    if (Trace) AppLog.Write("CEF-EXT", "注入文档脚本 url=" + frame.Url + " len=" + extScript.Length);
                     if (System.Environment.GetEnvironmentVariable("CHAOGUANG_DUMP_EXT_SCRIPT") == "1" && frame.IsMain)
                     {
                         try { System.IO.File.WriteAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cg-ext-script-dump.js"), extScript, System.Text.Encoding.UTF8); } catch { }

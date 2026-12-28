@@ -39,6 +39,7 @@
     var __msgListeners = [], __installListeners = [], __alarmListeners = [], __webRequestListeners = [];
     var __contextMenuListeners = [], __actionListeners = [], __notificationListeners = [];
     var __portListeners = [], __storageListeners = [], __dnrListeners = [], __webNavListeners = [];
+    var __historyVisitedListeners = [], __historyDeletedListeners = [], __cookiesChangedListeners = [];
     var __selfTab = { id: 0, index: 0, url: location.href, title: document.title || '', active: true, pinned: false };
 
     // 同源桥地址：HTTP/HTTPS 页面直接走当前源的 /__cg_msg，扩展虚拟源保留 /__cg_ext 前缀；
@@ -254,6 +255,15 @@
           break;
         case 'ext-dnr-matched':
           __fire(__dnrListeners, [{ request: m.request, rule: m.rule }]);
+          break;
+        case 'ext-history-visited':
+          __fire(__historyVisitedListeners, [m.item]);
+          break;
+        case 'ext-history-deleted':
+          __fire(__historyDeletedListeners, [{ allHistory: false, urls: [m.url] }]);
+          break;
+        case 'ext-cookies-changed':
+          __fire(__cookiesChangedListeners, [{ url: m.url, name: m.name, cause: 'explicit', removed: true }]);
           break;
       }
     };
@@ -588,10 +598,133 @@
       update: function (id, p, cb) { var w = { id: id, focused: true, type: 'normal', state: 'normal' }; if (cb) setTimeout(function () { cb(w); }, 0); return Promise.resolve(w); },
       create: function (p, cb) { var w = { id: 1, focused: true, type: 'normal', state: 'normal' }; if (cb) setTimeout(function () { cb(w); }, 0); return Promise.resolve(w); }
     };
+    function __dataTypesAll() {
+      return {
+        appcache: true, cache: true, cacheStorage: true, cookies: true, downloads: true,
+        fileSystems: true, formData: true, history: true, indexedDB: true, localStorage: true,
+        serverBoundCertificates: true, serviceWorkers: true, webSQL: true
+      };
+    }
+    __chrome.browsingData = {
+      settings: {
+        get: function (cb) {
+          var s = {
+            options: { since: 0, originTypes: { unprotectedWeb: true, protectedWeb: true, extension: true } },
+            dataToRemove: __dataTypesAll(), dataRemovalPermitted: __dataTypesAll()
+          };
+          if (cb) setTimeout(function () { cb(s); }, 0);
+          return Promise.resolve(s);
+        }
+      },
+      remove: function (options, dataToRemove, cb) {
+        return __request({ t: 'ext-browsingData', options: options || {}, dataTypes: dataToRemove || {} },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      },
+      removeCache: function (options, cb) { return __chrome.browsingData.remove(options, { cache: true, cacheStorage: true }, cb); },
+      removeCookies: function (options, cb) { return __chrome.browsingData.remove(options, { cookies: true }, cb); },
+      removeDownloads: function (options, cb) { return __chrome.browsingData.remove(options, { downloads: true }, cb); },
+      removeHistory: function (options, cb) { return __chrome.browsingData.remove(options, { history: true }, cb); },
+      removeLocalStorage: function (options, cb) { return __chrome.browsingData.remove(options, { localStorage: true }, cb); },
+      removeIndexedDB: function (options, cb) { return __chrome.browsingData.remove(options, { indexedDB: true }, cb); },
+      removeServiceWorkers: function (options, cb) { return __chrome.browsingData.remove(options, { serviceWorkers: true }, cb); },
+      removeFormData: function (options, cb) { return __chrome.browsingData.remove(options, { formData: true }, cb); },
+      removeFileSystems: function (options, cb) { return __chrome.browsingData.remove(options, { fileSystems: true }, cb); }
+    };
+
+    function __historyQuery(q) {
+      if (typeof q === 'string') return { text: q, maxResults: 100 };
+      if (!q || typeof q !== 'object') return { text: '', maxResults: 100 };
+      return { text: q.query || q.text || '', maxResults: q.maxResults || 100, startTime: q.startTime, endTime: q.endTime };
+    }
+    __chrome.history = {
+      onVisited: __event(__historyVisitedListeners),
+      onVisitRemoved: __event(__historyDeletedListeners),
+      search: function (q, cb) {
+        return __request({ t: 'ext-history', op: 'search', payload: __historyQuery(q) },
+          function (m) { if (cb) cb((m && m.data) || []); }, [])
+          .then(function (m) { return (m && m.data) || []; });
+      },
+      getVisits: function (details, cb) {
+        var d = typeof details === 'string' ? { url: details } : (details || {});
+        return __request({ t: 'ext-history', op: 'getVisits', payload: d },
+          function (m) { if (cb) cb((m && m.data) || []); }, [])
+          .then(function (m) { return (m && m.data) || []; });
+      },
+      addUrl: function (details, cb) {
+        var d = typeof details === 'string' ? { url: details } : (details || {});
+        if (cb) setTimeout(function () { cb(d); }, 0);
+        return Promise.resolve(d);
+      },
+      deleteUrl: function (details, cb) {
+        var d = typeof details === 'string' ? { url: details } : (details || {});
+        return __request({ t: 'ext-history', op: 'deleteUrl', payload: d },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      },
+      deleteRange: function (range, cb) {
+        return __request({ t: 'ext-history', op: 'deleteRange', payload: range || {} },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      },
+      deleteAll: function (cb) {
+        return __request({ t: 'ext-history', op: 'deleteAll' },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      }
+    };
+    __chrome.topSites = {
+      get: function (cb) {
+        return __request({ t: 'ext-topSites' }, function (m) { if (cb) cb((m && m.data) || []); }, [])
+          .then(function (m) { return (m && m.data) || []; });
+      }
+    };
+    __chrome.search = {
+      query: function (details, cb) {
+        return __request({ t: 'ext-search', payload: details || {} },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      }
+    };
+    __chrome.cookies = {
+      onChanged: __event(__cookiesChangedListeners),
+      get: function (details, cb) {
+        return __request({ t: 'ext-cookies', op: 'get', payload: details || {} },
+          function (m) { if (cb) cb((m && m.data) || null); }, null)
+          .then(function (m) { return (m && m.data) || null; });
+      },
+      getAll: function (details, cb) {
+        return __request({ t: 'ext-cookies', op: 'getAll', payload: details || {} },
+          function (m) { if (cb) cb((m && m.data) || []); }, [])
+          .then(function (m) { return (m && m.data) || []; });
+      },
+      set: function (details, cb) {
+        return __request({ t: 'ext-cookies', op: 'set', payload: details || {} },
+          function (m) { if (cb) cb((m && m.data) || null); }, null)
+          .then(function (m) { return (m && m.data) || null; });
+      },
+      remove: function (details, cb) {
+        return __request({ t: 'ext-cookies', op: 'remove', payload: details || {} },
+          function (m) { if (cb) cb((m && m.data) || null); }, null)
+          .then(function (m) { return (m && m.data) || null; });
+      },
+      removeAll: function (details, cb) {
+        return __request({ t: 'ext-cookies', op: 'removeAll', payload: details || {} },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      }
+    };
     __chrome.downloads = {
       onChanged: __event([]), onCreated: __event([]), onErased: __event([]),
-      search: function (q, cb) { if (cb) setTimeout(function () { cb([]); }, 0); return Promise.resolve([]); },
-      download: function (o, cb) { if (cb) setTimeout(function () { cb(0); }, 0); return Promise.resolve(0); }
+      search: function (q, cb) {
+        return __request({ t: 'ext-downloads', op: 'search', payload: q || {} },
+          function (m) { if (cb) cb((m && m.data) || []); }, [])
+          .then(function (m) { return (m && m.data) || []; });
+      },
+      erase: function (o, cb) {
+        return __request({ t: 'ext-downloads', op: 'erase', payload: o || {} },
+          function (m) { if (cb) cb(); }, null).then(function () {});
+      },
+      download: function (o, cb) {
+        var url = o && o.url;
+        if (url) __post({ t: 'ext-tabs', op: 'create', url: url, active: false });
+        if (cb) setTimeout(function () { cb(1); }, 0);
+        return Promise.resolve(1);
+      }
     };
     function __permList(p, key) {
       if (Array.isArray(p)) return key === 'permissions' ? p : [];
@@ -690,9 +823,17 @@
       window.registration = { scope: __getURL('/'), update: function () { return Promise.resolve(); } };
     }
     // 低频心跳 POST：在没有 API 调用时领取宿主主动事件（storage.onChanged、runtime.connect、通知点击等）。
+    // 多 iframe 页面若每个文档上下文每 250ms 轮询一次，会向 CEF IO 线程灌入每秒数百次请求，
+    // 拖慢真实网页资源加载；因此内容脚本降频，后台上下文保持较低延迟。
+    var __heartbeatLast = 0;
     setInterval(function () {
+      // 隐藏标签页降频但不能完全停止，否则后台标签中的扩展消息/存储事件会永久丢失。
+      var interval = __mode === 'background' ? 750
+        : (document.visibilityState === 'hidden' ? 2000 : 1000);
+      if (__heartbeatLast && Date.now() - __heartbeatLast < interval) return;
+      __heartbeatLast = Date.now();
       if (!__outTimer && !__outQueue.length) __sendBatch(null);
-    }, 250);
+    }, 500);
 
     window.__cgExtBridges[__id] = __chrome;
     return __chrome;

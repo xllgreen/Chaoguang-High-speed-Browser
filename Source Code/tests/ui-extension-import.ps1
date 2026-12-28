@@ -215,9 +215,10 @@ if ($app.Window) {
     Open-ExtensionsManager $app.Process.Id
     Check 'extensions-panel-lists-extension' ((Find-InAppPrefix $app.Process.Id 'Chaoguang Test Extension' $CT::Text) -ne $null) ''
 
-    # pin it
+    # 新安装扩展已按 Edge 行为默认固定；若未固定则在此固定。
     $pin = Find-InApp $app.Process.Id '固定到工具栏' $CT::Button
-    Check 'pin-control-present' ($pin -ne $null) ''
+    $alreadyPinned = Find-InApp $app.Process.Id '已固定' $CT::Button
+    Check 'pin-control-present' (($pin -ne $null) -or ($alreadyPinned -ne $null)) ''
     if ($pin) {
         try { $pin.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle() } catch { Invoke-El $pin }
         Start-Sleep -Seconds 2

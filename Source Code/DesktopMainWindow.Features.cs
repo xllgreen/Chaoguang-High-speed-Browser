@@ -1,6 +1,7 @@
 ﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Chaoguang.Desktop.Cef;
 using System.Net.Http;
 using System.Text.Json;
@@ -26,10 +27,42 @@ public sealed partial class MainWindow
     }
 
     // ================= 地址栏智能建议 =================
+    private TranslateTransform suggestCardTransform;
+
     private void SetSuggestLayerVisibility(Visibility visibility)
     {
         if (SuggestLayer == null) return;
+        bool wasHidden = SuggestLayer.Visibility != Visibility.Visible;
         SuggestLayer.Visibility = visibility;
+        if (visibility == Visibility.Visible && wasHidden)
+        {
+            try
+            {
+                suggestCardTransform ??= new TranslateTransform { Y = -6 };
+                SuggestCard.RenderTransform = suggestCardTransform;
+                SuggestCard.Opacity = 0;
+                var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+                AddTimeline(sb, new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+                {
+                    From = -6, To = 0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(200)),
+                    EasingFunction = new Microsoft.UI.Xaml.Media.Animation.BackEase { Amplitude = 0.35, EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut }
+                }, suggestCardTransform, "Y");
+                AddTimeline(sb, new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+                {
+                    From = 0, To = 1,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(160)),
+                    EnableDependentAnimation = true
+                }, SuggestCard, "Opacity");
+                sb.Begin();
+            }
+            catch { SuggestCard.Opacity = 1; }
+        }
+        else
+        {
+            SuggestCard.Opacity = 1;
+            if (suggestCardTransform != null) suggestCardTransform.Y = 0;
+        }
         UpdateCefHostBounds();
     }
 
@@ -182,9 +215,20 @@ public sealed partial class MainWindow
         {
             string dir = Path.Combine(appDataPath, "newtab");
             Directory.CreateDirectory(dir);
-            string index = Path.Combine(dir, "index.html");
-            File.WriteAllText(index, BuildNewTabHtml());
+            WriteNewTabHtml();
             core.SetVirtualHostNameToFolderMapping(NewTabHost, dir, CoreWebView2HostResourceAccessKind.Allow);
+        }
+        catch (Exception ex) { AppLog.Write("NEWTAB", ex.Message); }
+    }
+
+    // 主题切换时重写内置新标签页；只在 CEF 已就绪后调用，不影响启动路径。
+    private void WriteNewTabHtml()
+    {
+        try
+        {
+            string dir = Path.Combine(appDataPath, "newtab");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "index.html"), BuildNewTabHtml());
         }
         catch (Exception ex) { AppLog.Write("NEWTAB", ex.Message); }
     }
@@ -198,10 +242,11 @@ public sealed partial class MainWindow
             .Take(12)
             .Select(g => new { host = g.Key, url = g.First().Url, title = g.First().Title });
         var cards = new System.Text.StringBuilder();
+        int cardIndex = 0;
         foreach (var s in sites)
         {
             string title = string.IsNullOrWhiteSpace(s.title) ? s.host : s.title;
-            cards.Append("<a class=\"card\" href=\"").Append(System.Net.WebUtility.HtmlEncode(s.url)).Append("\">")
+            cards.Append("<a class=\"card\" style=\"--i:").Append(cardIndex++).Append("\" href=\"").Append(System.Net.WebUtility.HtmlEncode(s.url)).Append("\">")
                  .Append("<div class=\"fav\">").Append(System.Net.WebUtility.HtmlEncode(s.host.Length > 0 ? s.host[..1].ToUpper() : "?")).Append("</div>")
                  .Append("<div class=\"t\">").Append(System.Net.WebUtility.HtmlEncode(title.Length > 24 ? title[..24] + "…" : title)).Append("</div>")
                  .Append("<div class=\"h\">").Append(System.Net.WebUtility.HtmlEncode(s.host)).Append("</div></a>");
@@ -209,20 +254,42 @@ public sealed partial class MainWindow
         if (cards.Length == 0)
             cards.Append("<div class=\"empty\">浏览一些网站后，这里会显示常用站点。</div>");
         string searchUrl = string.IsNullOrWhiteSpace(preferences.SearchUrl) ? "https://www.baidu.com/s?wd=" : preferences.SearchUrl;
-        return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>新标签页 · 晁光</title><style>" +
-            "body{margin:0;font-family:'Segoe UI','Microsoft YaHei',sans-serif;background:linear-gradient(135deg,#0f2027,#203a43,#2c5364);color:#fff;min-height:100vh;}" +
-            ".wrap{max-width:900px;margin:0 auto;padding:70px 24px;}h1{font-weight:600;letter-spacing:1px;margin-bottom:28px;}" +
-            "form{display:flex;background:rgba(255,255,255,.12);border-radius:12px;padding:6px;backdrop-filter:blur(8px);}" +
-            "input{flex:1;border:0;background:transparent;color:#fff;font-size:16px;padding:12px 14px;outline:none;}input::placeholder{color:rgba(255,255,255,.6);}" +
-            "button{border:0;border-radius:8px;padding:0 22px;background:#4a90e2;color:#fff;font-size:15px;cursor:pointer;}" +
+        string themeAttr = preferences.Theme == 1 ? " data-theme=\"light\"" : preferences.Theme == 2 ? " data-theme=\"dark\"" : "";
+        const string darkVars = ":root{--bg1:#0f2027;--bg2:#203a43;--bg3:#2c5364;--fg:#fff;--muted:rgba(255,255,255,.65);--glass:rgba(255,255,255,.10);--glass-hover:rgba(255,255,255,.18);--border:rgba(255,255,255,.16);--sheen:rgba(255,255,255,.18);--glow:rgba(255,255,255,.20);--accent:#4a90e2;--shadow:0 10px 30px rgba(0,0,0,.22);--ph:rgba(255,255,255,.62);}";
+        const string lightVars = "[data-theme=\"light\"]{--bg1:#eef4fb;--bg2:#e4eef9;--bg3:#f7fafc;--fg:#1b2430;--muted:rgba(27,36,48,.62);--glass:rgba(255,255,255,.58);--glass-hover:rgba(255,255,255,.85);--border:rgba(255,255,255,.88);--sheen:rgba(255,255,255,.8);--glow:rgba(255,255,255,.65);--accent:#2f7bff;--shadow:0 10px 28px rgba(32,64,110,.10);--ph:rgba(27,36,48,.45);}";
+        const string autoLightVars = "@media (prefers-color-scheme:light){:root:not([data-theme=\"dark\"]){--bg1:#eef4fb;--bg2:#e4eef9;--bg3:#f7fafc;--fg:#1b2430;--muted:rgba(27,36,48,.62);--glass:rgba(255,255,255,.58);--glass-hover:rgba(255,255,255,.85);--border:rgba(255,255,255,.88);--sheen:rgba(255,255,255,.8);--glow:rgba(255,255,255,.65);--accent:#2f7bff;--shadow:0 10px 28px rgba(32,64,110,.10);--ph:rgba(27,36,48,.45);}}";
+        const string grain = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")";
+        return "<!doctype html><html lang=\"zh\"" + themeAttr + "><head><meta charset=\"utf-8\"><title>新标签页 · 晁光</title><style>" +
+            darkVars + lightVars + autoLightVars +
+            "body{margin:0;font-family:'Segoe UI','Microsoft YaHei',sans-serif;background:linear-gradient(135deg,var(--bg1),var(--bg2),var(--bg3));color:var(--fg);min-height:100vh;transition:background .25s,color .25s;}" +
+            "body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;background:radial-gradient(640px circle at var(--mx,50%) var(--my,20%),var(--glow),transparent 62%);opacity:.6;animation:ambient-breathe 9s ease-in-out infinite;}" +
+            "body::after{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;opacity:.035;background-image:" + grain + ";}" +
+            "@keyframes ambient-breathe{0%,100%{opacity:.45}50%{opacity:.72}}" +
+            "@keyframes sheen-sweep{from{transform:translateX(-160%)}to{transform:translateX(160%)}}" +
+            "@keyframes card-pop{from{opacity:0;transform:translateY(14px) scale(.96)}to{opacity:1;transform:none}}" +
+            ".wrap{position:relative;z-index:1;max-width:900px;margin:0 auto;padding:70px 24px;}h1{font-weight:600;letter-spacing:1px;margin-bottom:28px;}" +
+            "form{position:relative;overflow:hidden;display:flex;background:var(--glass);border:1px solid var(--border);border-radius:14px;padding:6px;backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);box-shadow:inset 0 1px 0 var(--sheen),inset 0 -1px 0 rgba(0,0,0,.06),var(--shadow);}" +
+            "form::before{content:'';position:absolute;inset:0 auto 0 0;width:55%;background:linear-gradient(90deg,transparent,var(--sheen),transparent);pointer-events:none;transform:translateX(-160%);}" +
+            "form:focus-within::before{animation:sheen-sweep 1.1s cubic-bezier(.25,.8,.25,1) 1;}" +
+            "form>*{position:relative;z-index:1;}" +
+            "input{flex:1;border:0;background:transparent;color:var(--fg);font-size:16px;padding:12px 14px;outline:none;}input::placeholder{color:var(--ph);}" +
+            "button{border:0;border-radius:10px;padding:0 22px;background:var(--accent);color:#fff;font-size:15px;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.28);transition:filter .15s,transform .32s cubic-bezier(.34,1.56,.64,1);}button:hover{filter:brightness(1.08);}button:active{transform:scale(.94);}" +
             ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;margin-top:40px;}" +
-            ".card{display:block;text-decoration:none;color:#fff;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:16px;transition:.15s;}" +
-            ".card:hover{background:rgba(255,255,255,.18);transform:translateY(-2px);}.fav{width:40px;height:40px;border-radius:10px;background:#4a90e2;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;margin-bottom:10px;}" +
-            ".t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.h{font-size:12px;opacity:.65;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.empty{opacity:.7;grid-column:1/-1;text-align:center;padding:30px;}</style></head><body><div class=\"wrap\">" +
+            ".card{position:relative;overflow:hidden;display:block;text-decoration:none;color:var(--fg);background:var(--glass);border:1px solid var(--border);border-radius:14px;padding:16px;backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);box-shadow:inset 0 1px 0 var(--sheen),inset 0 -1px 0 rgba(0,0,0,.06),var(--shadow);animation:card-pop .46s cubic-bezier(.34,1.56,.64,1) backwards;animation-delay:calc(var(--i,0)*40ms);transition:transform .42s cubic-bezier(.34,1.56,.64,1),background .22s,box-shadow .32s;}" +
+            ".card::before{content:'';position:absolute;inset:0;background:radial-gradient(220px circle at var(--gx,50%) var(--gy,0%),var(--sheen),transparent 65%);pointer-events:none;opacity:.8;}" +
+            ".card::after{content:'';position:absolute;inset:auto 0 0 0;height:1px;background:linear-gradient(90deg,transparent,var(--border),transparent);pointer-events:none;opacity:.7;}" +
+            ".card>*{position:relative;z-index:1;}" +
+            ".card:hover{background:var(--glass-hover);transform:translateY(-3px) scale(1.02);box-shadow:inset 0 1px 0 var(--sheen),0 18px 36px rgba(0,0,0,.20);}" +
+            "input:focus-visible,button:focus-visible,.card:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}" +
+            ".fav{width:40px;height:40px;border-radius:10px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;margin-bottom:10px;transition:transform .42s cubic-bezier(.34,1.56,.64,1);}.card:hover .fav{transform:scale(1.08) rotate(-4deg);}" +
+            ".t{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.h{font-size:12px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.empty{color:var(--muted);grid-column:1/-1;text-align:center;padding:30px;}" +
+            "@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;}}</style></head><body><div class=\"wrap\">" +
             "<h1>晁光高速浏览器</h1>" +
             "<form id=\"cg-nt-form\"><input id=\"cg-nt-q\" placeholder=\"搜索或输入网址\" autofocus><button type=\"submit\">搜索</button></form>" +
             "<div class=\"grid\">" + cards + "</div></div><script>" +
             "var __s=" + JsonSerializer.Serialize(searchUrl) + ";" +
+            "document.addEventListener('pointermove',function(e){document.documentElement.style.setProperty('--mx',e.clientX+'px');document.documentElement.style.setProperty('--my',e.clientY+'px');});" +
+            "document.querySelectorAll('.card').forEach(function(c){c.addEventListener('pointermove',function(e){var r=c.getBoundingClientRect();c.style.setProperty('--gx',(e.clientX-r.left)+'px');c.style.setProperty('--gy',(e.clientY-r.top)+'px');});});" +
             "document.getElementById('cg-nt-form').addEventListener('submit',function(e){e.preventDefault();" +
             "var v=document.getElementById('cg-nt-q').value.trim();if(!v)return;" +
             "var u=/^https?:\\/\\//i.test(v)?v:(/^[\\w-]+(\\.[\\w-]+)+(?:\\/.*)?$/.test(v)?'https://'+v:__s+encodeURIComponent(v));" +
@@ -500,6 +567,9 @@ public sealed partial class MainWindow
             args.Add("--dns-over-https-templates=" + preferences.DnsTemplate);
         }
         if (ForceDarkActiveNow()) args.Add("--force-dark-mode");
+        // 仅诊断用途：显式设置环境变量时开启 CDP 调试端口，排查扩展页面渲染问题。
+        string cdpPort = Environment.GetEnvironmentVariable("CHAOGUANG_CDP_PORT");
+        if (!string.IsNullOrWhiteSpace(cdpPort)) args.Add("--remote-debugging-port=" + cdpPort.Trim());
         return string.Join(" ", args);
     }
 
@@ -752,10 +822,12 @@ public sealed partial class MainWindow
         AddAction("AI 侧边助手", "多接口 / 多模型 / 历史对话", "\uE99A", () => ShowAiSidebar());
         AddAction("翻译选中文本 / 朗读", "划词翻译，复用已配置 AI", "\uE774", () => _ = TranslateSelectionAsync());
         AddAction("隐私与站点数据", "Cookie / 权限 / 拦截 / 清理", "\uE72E", () => _ = ShowPrivacyDashboardAsync());
+        AddAction("上网时长统计", "按域名 / 按天与每日提醒", "\uE9D9", () => _ = ShowUsageStatsAsync());
         AddAction("稍后读 / 本地知识库", "剪藏与阅读列表", "\uE8F1", () => _ = ShowReadLaterAsync());
         AddAction("网页截图", "截图与标注", "\uE871", () => Screenshot_Click(null, null));
         AddAction("阅读模式", "精简当前页排版", "\uE736", () => ReadingMode_Click(null, null));
         AddAction("标签页搜索", "只搜索已打开的标签", "\uE71E", () => ShowTabSearch());
+        AddAction("标签页组管理…", "分组着色 / 折叠 / 整组关闭", "\uE7C1", () => _ = ShowManageTabGroupsAsync());
         AddAction("浏览器设置", "全部选项", "\uE713", () => ShowSettings());
         AddAction("导出稍后读知识库（Markdown）", "把全部剪藏导出为 .md 文件", "\uE8F1", () => _ = ExportReadLaterMarkdownAsync());
         AddAction("新建容器标签…", "多账号隔离 / 独立登录环境", "\uE7C8", () => _ = NewContainerAsync());
@@ -1545,7 +1617,30 @@ public sealed partial class MainWindow
     private Grid historyLayer;
     private Border historyDrawer;
     private TextBox historyFilterBox;
+    private ComboBox historySiteFilter;
     private StackPanel historyListHost;
+
+    private static string HistoryHost(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https") ? uri.Host : "";
+
+    private async Task DeleteHistoryItemAsync(HistoryItem item)
+    {
+        if (item == null) return;
+        history.Remove(item);
+        await SaveListAsync("history.json", history);
+    }
+
+    private void RefreshHistorySiteFilter()
+    {
+        if (historySiteFilter == null) return;
+        string current = historySiteFilter.SelectedItem as string;
+        var hosts = history.Select(h => HistoryHost(h.Url)).Where(h => h.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(h => h, StringComparer.OrdinalIgnoreCase).Take(60).ToList();
+        historySiteFilter.Items.Clear();
+        historySiteFilter.Items.Add("全部站点");
+        foreach (var h in hosts) historySiteFilter.Items.Add(h);
+        historySiteFilter.SelectedItem = hosts.Contains(current ?? "", StringComparer.OrdinalIgnoreCase) ? current : "全部站点";
+    }
 
     private void ShowHistorySidebar()
     {
@@ -1553,10 +1648,37 @@ public sealed partial class MainWindow
         {
             if (historyLayer == null) EnsureHistoryLayer();
             bool show = historyLayer.Visibility != Visibility.Visible;
-            historyLayer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-            if (show) RenderHistorySidebar();
+            if (!show) { CloseHistorySidebar(); return; }
+            ResetSidebarCloseState();
+            CloseOtherSidebars(SidebarKind.History);
+            EnsureSharedSidebarDim();
+            historyLayer.Visibility = Visibility.Visible;
+            sharedSidebarDim.Visibility = Visibility.Visible;
+            activeSidebar = SidebarKind.History;
+            AnimateSidebar(historyDrawerTransform, 360, 0);
+            UpdateCefHostBounds();
+            RefreshHistorySiteFilter();
+            RenderHistorySidebar();
         }
         catch (Exception ex) { Status.Text = "打开历史记录侧边栏失败：" + ex.Message; }
+    }
+
+    private void CloseHistorySidebar()
+    {
+        if (historyLayer == null || historyLayer.Visibility != Visibility.Visible) return;
+        BeginSidebarClose();
+        if (activeSidebar == SidebarKind.History) activeSidebar = SidebarKind.None;
+        UpdateCefHostBounds();
+        AnimateSidebar(historyDrawerTransform, historyDrawerTransform?.X ?? 0, 360, () =>
+        {
+            try
+            {
+                historyLayer.Visibility = Visibility.Collapsed;
+                if (sharedSidebarDim != null) sharedSidebarDim.Visibility = Visibility.Collapsed;
+            }
+            catch { }
+            EndSidebarClose();
+        });
     }
 
     private void EnsureHistoryLayer()
@@ -1572,10 +1694,10 @@ public sealed partial class MainWindow
         var title = new TextBlock { Text = "历史记录", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(title, 0);
         var closeBtn = new Button { Content = "\uE711", FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(8, 6, 8, 6), VerticalAlignment = VerticalAlignment.Center };
-        closeBtn.Click += (_, _) => { if (historyLayer != null) historyLayer.Visibility = Visibility.Collapsed; };
+        closeBtn.Click += (_, _) => CloseHistorySidebar();
         ToolTipService.SetToolTip(closeBtn, "关闭");
         var openFullBtn = new Button { Content = "\uE8A7", FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(8, 6, 8, 6), VerticalAlignment = VerticalAlignment.Center };
-        openFullBtn.Click += (_, _) => { if (historyLayer != null) historyLayer.Visibility = Visibility.Collapsed; OpenHistoryInNewTab(); };
+        openFullBtn.Click += (_, _) => { CloseHistorySidebar(); OpenHistoryInNewTab(); };
         ToolTipService.SetToolTip(openFullBtn, "在新标签页打开完整历史");
         var headerBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         headerBtns.Children.Add(openFullBtn);
@@ -1584,26 +1706,34 @@ public sealed partial class MainWindow
         header.Children.Add(title);
         header.Children.Add(headerBtns);
 
+        historySiteFilter = new ComboBox { Margin = new Thickness(10, 0, 10, 6), HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "按站点筛选" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(historySiteFilter, "按站点筛选历史");
+        historySiteFilter.SelectionChanged += (_, _) => RenderHistorySidebar();
+
         var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.Children.Add(header);
         root.Children.Add(historyFilterBox);
         Grid.SetRow(historyFilterBox, 1);
+        root.Children.Add(historySiteFilter);
+        Grid.SetRow(historySiteFilter, 2);
         root.Children.Add(scroll);
-        Grid.SetRow(scroll, 2);
+        Grid.SetRow(scroll, 3);
 
+        historyDrawerTransform = new TranslateTransform { X = 360 };
         historyDrawer = new Border
         {
             Width = 360,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White),
-            BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.LightGray),
+            Background = DrawerBackgroundBrush(),
+            BorderBrush = DrawerBorderBrush(),
             BorderThickness = new Thickness(1, 0, 0, 0),
-            Child = root
+            RenderTransform = historyDrawerTransform,
+            Child = WrapGlassContent(root, drawer: true)
         };
-        try { historyDrawer.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Application.Current.RequestedTheme == ApplicationTheme.Dark ? Windows.UI.Color.FromArgb(255, 0x20, 0x20, 0x20) : Windows.UI.Color.FromArgb(255, 0xF4, 0xF4, 0xF5)); } catch { }
         historyLayer = new Grid { Background = null, Visibility = Visibility.Collapsed };
         Grid.SetRow(historyLayer, 3);
         historyLayer.Children.Add(historyDrawer);
@@ -1615,7 +1745,11 @@ public sealed partial class MainWindow
         if (historyListHost == null) return;
         historyListHost.Children.Clear();
         string q = historyFilterBox?.Text ?? "";
-        var items = history.Where(h => string.IsNullOrWhiteSpace(q) || (h.Title ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) || (h.Url ?? "").Contains(q, StringComparison.OrdinalIgnoreCase))
+        string site = historySiteFilter?.SelectedItem as string;
+        if (string.IsNullOrEmpty(site) || site == "全部站点") site = "";
+        var items = history.Where(h =>
+                (string.IsNullOrWhiteSpace(q) || (h.Title ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) || (h.Url ?? "").Contains(q, StringComparison.OrdinalIgnoreCase))
+                && (site.Length == 0 || string.Equals(HistoryHost(h.Url), site, StringComparison.OrdinalIgnoreCase)))
             .OrderByDescending(h => h.Visited).Take(120).ToList();
         if (items.Count == 0) { historyListHost.Children.Add(new TextBlock { Text = "没有历史记录。", Opacity = 0.7, Margin = new Thickness(8) }); return; }
         DateTime lastDay = DateTime.MinValue;
@@ -1626,14 +1760,23 @@ public sealed partial class MainWindow
                 lastDay = h.Visited.Date;
                 historyListHost.Children.Add(new TextBlock { Text = lastDay.ToString("yyyy年MM月dd日 ddd"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(6, 8, 0, 4) });
             }
+            var row = new Grid { ColumnSpacing = 4 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var btn = new Button { Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Left, HorizontalAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(6, 4, 6, 4) };
             var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             sp.Children.Add(new TextBlock { Text = h.Visited.ToString("HH:mm"), Width = 40, Opacity = 0.7, FontSize = 12 });
-            sp.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(h.Title) ? h.Url : h.Title, Width = 250, TextTrimming = TextTrimming.CharacterEllipsis });
+            sp.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(h.Title) ? h.Url : h.Title, Width = 220, TextTrimming = TextTrimming.CharacterEllipsis });
             btn.Content = sp;
             string url = h.Url;
-            btn.Click += (_, _) => { CreateTab(url); if (historyLayer != null) historyLayer.Visibility = Visibility.Collapsed; };
-            historyListHost.Children.Add(btn);
+            btn.Click += (_, _) => { CreateTab(url); CloseHistorySidebar(); };
+            Grid.SetColumn(btn, 0); row.Children.Add(btn);
+            var del = new Button { Content = "\uE74D", FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 11, Padding = new Thickness(4, 2, 4, 2), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(del, "删除历史记录：" + (h.Title ?? h.Url));
+            var entry = h;
+            del.Click += async (_, _) => { await DeleteHistoryItemAsync(entry); RefreshHistorySiteFilter(); RenderHistorySidebar(); };
+            Grid.SetColumn(del, 1); row.Children.Add(del);
+            historyListHost.Children.Add(row);
         }
     }
 
@@ -1653,30 +1796,52 @@ public sealed partial class MainWindow
     {
         var panel = new StackPanel { Spacing = 8, Padding = new Thickness(16), HorizontalAlignment = HorizontalAlignment.Stretch };
         var top = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var filter = new TextBox { PlaceholderText = "搜索历史记录…", Width = 320 };
+        var filter = new TextBox { PlaceholderText = "搜索历史记录…", Width = 260 };
+        var site = new ComboBox { PlaceholderText = "全部站点", Width = 180 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(site, "按站点筛选历史");
+        site.Items.Add("全部站点");
+        foreach (var host in history.Select(h => HistoryHost(h.Url)).Where(h => h.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(h => h, StringComparer.OrdinalIgnoreCase).Take(100)) site.Items.Add(host);
+        site.SelectedIndex = 0;
+        var range = new ComboBox { ItemsSource = new[] { "全部时间", "今天", "最近 7 天", "最近 30 天" }, SelectedIndex = 0, Width = 120 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(range, "按时间范围筛选历史");
+        var clearFiltered = new Button { Content = "清除筛选结果" };
         var close = new Button { Content = "返回浏览" };
         close.Click += (_, _) => ShowActiveTab();
         var clear = new Button { Content = "清除全部历史" };
-        top.Children.Add(filter); top.Children.Add(clear); top.Children.Add(close);
+        top.Children.Add(filter); top.Children.Add(site); top.Children.Add(range); top.Children.Add(clearFiltered); top.Children.Add(clear); top.Children.Add(close);
         var listHost = new StackPanel { Spacing = 2 };
         var scroll = new ScrollViewer { Content = listHost, MaxHeight = 560, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         panel.Children.Add(top); panel.Children.Add(scroll);
 
+        List<HistoryItem> FilteredItems()
+        {
+            string q = filter.Text ?? "";
+            string host = site.SelectedItem as string;
+            if (string.IsNullOrEmpty(host) || host == "全部站点") host = "";
+            DateTime cutoff = range.SelectedIndex switch { 1 => DateTime.Today, 2 => DateTime.Now.AddDays(-7), 3 => DateTime.Now.AddDays(-30), _ => DateTime.MinValue };
+            return history.Where(h =>
+                    (string.IsNullOrWhiteSpace(q) || (h.Title ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) || (h.Url ?? "").Contains(q, StringComparison.OrdinalIgnoreCase))
+                    && (host.Length == 0 || string.Equals(HistoryHost(h.Url), host, StringComparison.OrdinalIgnoreCase))
+                    && h.Visited >= cutoff)
+                .OrderByDescending(h => h.Visited).ToList();
+        }
+
         void Render()
         {
             listHost.Children.Clear();
-            string q = filter.Text ?? "";
-            var items = history.Where(h => string.IsNullOrWhiteSpace(q) || (h.Title ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) || (h.Url ?? "").Contains(q, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(h => h.Visited).Take(500).ToList();
-            if (items.Count == 0) listHost.Children.Add(new TextBlock { Text = "没有历史记录。", Opacity = 0.7 });
+            var items = FilteredItems();
+            if (items.Count == 0) { listHost.Children.Add(new TextBlock { Text = "没有历史记录。", Opacity = 0.7 }); return; }
             DateTime lastDay = DateTime.MinValue;
-            foreach (var h in items)
+            foreach (var h in items.Take(500))
             {
                 if (h.Visited.Date != lastDay)
                 {
                     lastDay = h.Visited.Date;
                     listHost.Children.Add(new TextBlock { Text = lastDay.ToString("yyyy年MM月dd日 ddd"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 4) });
                 }
+                var row = new Grid { ColumnSpacing = 6 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var btn = new Button { Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Left, HorizontalAlignment = HorizontalAlignment.Stretch };
                 var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
                 sp.Children.Add(new TextBlock { Text = h.Visited.ToString("HH:mm"), Width = 52, Opacity = 0.7, FontSize = 12 });
@@ -1685,11 +1850,36 @@ public sealed partial class MainWindow
                 btn.Content = sp;
                 string url = h.Url;
                 btn.Click += (_, _) => { CreateTab(url); ShowActiveTab(); };
-                listHost.Children.Add(btn);
+                Grid.SetColumn(btn, 0); row.Children.Add(btn);
+                var del = new Button { Content = "\uE74D", FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 12, Padding = new Thickness(6, 2, 6, 2), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(del, "删除历史记录：" + (h.Title ?? h.Url));
+                var entry = h;
+                del.Click += async (_, _) => { await DeleteHistoryItemAsync(entry); Render(); };
+                Grid.SetColumn(del, 1); row.Children.Add(del);
+                listHost.Children.Add(row);
             }
+            if (items.Count > 500) listHost.Children.Add(new TextBlock { Text = "仅显示最近 500 条（共 " + items.Count + " 条匹配），可用筛选缩小范围。", Opacity = 0.6, FontSize = 12, Margin = new Thickness(0, 8, 0, 0) });
         }
         filter.TextChanged += (_, _) => Render();
-        clear.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Render(); Status.Text = "历史记录已清除。"; };
+        site.SelectionChanged += (_, _) => Render();
+        range.SelectionChanged += (_, _) => Render();
+        clearFiltered.Click += async (_, _) =>
+        {
+            var targets = FilteredItems();
+            if (targets.Count == 0) { Status.Text = "当前筛选条件下没有可清除的历史记录。"; return; }
+            var confirm = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "清除筛选结果", Content = "确定删除当前筛选出的 " + targets.Count + " 条历史记录吗？", PrimaryButtonText = "删除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+            foreach (var item in targets) history.Remove(item);
+            await SaveListAsync("history.json", history);
+            Render();
+            Status.Text = "已删除 " + targets.Count + " 条历史记录。";
+        };
+        clear.Click += async (_, _) =>
+        {
+            var confirm = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "清除全部历史", Content = "确定清除全部 " + history.Count + " 条历史记录吗？", PrimaryButtonText = "清除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+            history.Clear(); await SaveListAsync("history.json", history); Render(); Status.Text = "历史记录已清除。";
+        };
         Render();
 
         ShowCefView(null);

@@ -23,7 +23,12 @@ public sealed partial class MainWindow
     // 位于 cefHostForm 之下而被遮挡；对话框打开期间用网页快照垫底，保证设置完整可见且网页不消失。
     private Microsoft.UI.Xaml.Controls.Image cefPageSnapshot;
     private DateTime lastSnapshotUtc = DateTime.MinValue;
-    private const int SnapshotIntervalMs = 2500;
+    // 弹层遮挡状态：进入/退出各只切换一次宿主可见性，避免动画帧反复 hide/show 造成网页跳变。
+    private bool cefOverlaySuppressed;
+    private DateTime lastOverlayClearUtc = DateTime.MinValue;
+    private bool updatingCefBounds;
+    private string lastPopupRaiseSignature = "";
+    private DateTime lastPopupRaiseUtc = DateTime.MinValue;
 
     private const int GWL_HWNDPARENT = -8;
     private const uint SWP_NOACTIVATE = 0x0010;
@@ -96,7 +101,13 @@ public sealed partial class MainWindow
             syncTimer.Tick += (_, _) => UpdateCefHostBounds();
             syncTimer.Start();
             EnsurePageSnapshot();
-            Closed += (_, _) => { try { cefHostForm?.Close(); cefHostForm?.Dispose(); } catch { } };
+            Closed += (_, _) =>
+            {
+                try { RemovePopupDismissHooks(); } catch { }
+                try { cefPopupView?.Close(); } catch { }
+                try { cefHostForm?.Close(); cefHostForm?.Dispose(); } catch { }
+                try { cefPopupForm?.Close(); cefPopupForm?.Dispose(); } catch { }
+            };
         }
         catch (Exception ex) { AppLog.Write("CEF-HOST", "初始化宿主失败：" + ex.Message); }
     }
@@ -107,23 +118,37 @@ public sealed partial class MainWindow
         {
             if (!visible)
             {
+                // 不重置 cefLast*，也不把宿主缩成 1x1：保持上次真实边界，
+                // 恢复时只 Show、不再触发 CEF 重排，避免网页内容“跳一下”。
                 if (cefHostVisible)
                 {
                     cefHostForm.Hide();
                     cefHostVisible = false;
                 }
-                cefLastX = cefLastY = cefLastW = cefLastH = -1;
                 return;
             }
+            if (x == cefLastX && y == cefLastY && w == cefLastW && h == cefLastH)
+            {
+                if (!cefHostVisible)
+                {
+                    cefHostForm.Show();
+                    cefHostVisible = true;
+                    MainWindow.Current?.HideLoadingPlaceholder();
+                    RaiseXamlPopupsAboveCefHost(cefHostForm.Handle, force: true);
+                }
+                return;
+            }
+            cefLastX = x; cefLastY = y; cefLastW = w; cefLastH = h;
+            // 先摆好位置再 Show，避免宿主以默认 1x1 尺寸闪一帧白/黑块。
+            SetWindowPos(cefHostForm.Handle, IntPtr.Zero, x, y, w, h, SWP_NOACTIVATE);
             if (!cefHostVisible)
             {
                 cefHostForm.Show();
                 cefHostVisible = true;
-                cefLastX = cefLastY = cefLastW = cefLastH = -1;
+                MainWindow.Current?.HideLoadingPlaceholder();
             }
-            if (x == cefLastX && y == cefLastY && w == cefLastW && h == cefLastH) return;
-            cefLastX = x; cefLastY = y; cefLastW = w; cefLastH = h;
-            SetWindowPos(cefHostForm.Handle, IntPtr.Zero, x, y, w, h, SWP_NOACTIVATE);
+            // 宿主置顶后立刻把 XAML 弹层提回上方，避免“更多工具”子菜单等被网页盖住。
+            RaiseXamlPopupsAboveCefHost(cefHostForm.Handle, force: true);
         }
         catch (Exception ex) { AppLog.Write("CEF-HOST", "更新宿主位置失败：" + ex.Message); }
     }
@@ -145,32 +170,25 @@ public sealed partial class MainWindow
         else RootGrid.Children.Add(cefPageSnapshot);
     }
 
-    // MenuFlyout / ToolTip 由 WinUI 放到独立 PopupWindowSiteBridge 顶层窗口，可由 Z 序提升；
-    // ContentDialog / 自定义 Flyout 则在主窗口表面绘制，需要网页快照垫底才不会被 CEF 宿主遮挡。
-    private static bool IsIndependentPopupVisual(DependencyObject root, int depth = 0)
-    {
-        if (root == null || depth > 12) return false;
-        string typeName = root.GetType().Name;
-        if (typeName.IndexOf("MenuFlyout", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            typeName.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        int count = VisualTreeHelper.GetChildrenCount(root);
-        for (int i = 0; i < count; i++)
-            if (IsIndependentPopupVisual(VisualTreeHelper.GetChild(root, i), depth + 1)) return true;
-        return false;
-    }
-
-    private void CapturePageSnapshot()
+    // 返回 true 表示已安排异步隐藏宿主（快照解码后）或宿主本已隐藏；
+    // 返回 false 表示抓图不可用，调用方应立即隐藏宿主，绝不使弹层被网页遮挡。
+    private bool CapturePageSnapshot()
     {
         try
         {
-            if (cefPageSnapshot == null || !cefHostVisible) return;
+            if (cefPageSnapshot == null || !cefHostVisible) return true;
             GetWindowRect(cefHostForm.Handle, out var r);
             int w = r.Right - r.Left, h = r.Bottom - r.Top;
-            if (w <= 4 || h <= 4) return;
+            if (w <= 4 || h <= 4) return false;
             // 仅在主窗口处于前台时更新快照，避免把遮挡在浏览器之上的其它窗口（深色 IDE 等）拍进去形成黑条。
             bool foreground = GetForegroundWindow() == cefParentHwnd ||
                 GetWindowThreadProcessId(GetForegroundWindow(), out var fgPid) == GetCurrentProcessId();
-            if (!foreground) { lastSnapshotUtc = DateTime.UtcNow; return; }
+            if (!foreground)
+            {
+                // 尚未拍到任何快照时不要写入节流时间，否则恢复前台后仍会长时间露出空白底色。
+                if (cefPageSnapshot.Source != null) lastSnapshotUtc = DateTime.UtcNow;
+                return false;
+            }
             using var bmp = new System.Drawing.Bitmap(w, h);
             using var g = System.Drawing.Graphics.FromImage(bmp);
             IntPtr hdc = g.GetHdc();
@@ -194,17 +212,35 @@ public sealed partial class MainWindow
                 CreateOptions = Microsoft.UI.Xaml.Media.Imaging.BitmapCreateOptions.IgnoreImageCache,
                 UriSource = new Uri(path, UriKind.Absolute)
             };
+            bool hadPrevious = cefPageSnapshot.Source != null;
+            img.ImageOpened += (_, _) =>
+            {
+                // 快照解码完成后再隐藏 CEF 宿主，避免先露出空白 XAML 底色再闪出网页。
+                if (cefOverlaySuppressed)
+                {
+                    if (cefPageSnapshot != null) cefPageSnapshot.Visibility = Visibility.Visible;
+                    SetCefHostFormBounds(0, 0, 1, 1, false);
+                }
+            };
             cefPageSnapshot.Source = img;
             lastSnapshotUtc = DateTime.UtcNow;
+            // 已有上一张解码好的快照时可直接隐藏宿主，新图解码期间继续显示旧图。
+            if (hadPrevious && cefOverlaySuppressed)
+                SetCefHostFormBounds(0, 0, 1, 1, false);
+            return true;
         }
-        catch (Exception ex) { AppLog.Write("CEF-HOST", "捕获网页快照失败：" + ex.Message); }
+        catch (Exception ex)
+        {
+            AppLog.Write("CEF-HOST", "捕获网页快照失败：" + ex.Message);
+            return false;
+        }
     }
 
     // 将 WinUI 的 XAML 弹层窗口（MenuFlyout / ContentDialog / Flyout / ToolTip）提升到 CEF 宿主之上，
     // 并返回最上层的弹层窗口句柄，供扩展 popup 网页继续叠在弹层卡片内容区之上。
     // 之前采用「有弹层就隐藏 CEF 宿主窗口」的做法，会导致打开设置、更多菜单或部分扩展时网页消失、关闭又出现；
     // Edge 的实现是网页始终可见，弹层只是覆盖在网页之上，因此这里改为只调整 Z 序。
-    private IntPtr RaiseXamlPopupsAboveCefHost(IntPtr insertAfter)
+    private IntPtr RaiseXamlPopupsAboveCefHost(IntPtr insertAfter, bool force = false)
     {
         uint pid = GetCurrentProcessId();
         var popups = new List<IntPtr>();
@@ -222,15 +258,48 @@ public sealed partial class MainWindow
         // SetWindowPos 的 hWndInsertAfter 表示“放到该窗口之后（下方）”，所以要把弹层提升到其他窗口
         // 之上必须传 HWND_TOP（IntPtr.Zero）。EnumWindows 已是自顶向下顺序，逆序逐个置顶可保持
         // 弹层之间的相对层次，同时全部位于 CEF 宿主之上。
-        for (int i = popups.Count - 1; i >= 0; i--)
-            SetWindowPos(popups[i], IntPtr.Zero, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // 常规刷新做短节流避免高频重排干扰菜单交互；CEF 宿主刚置顶/显示时强制提升，
+        // 确保“更多工具”二级子菜单和关于页等内容始终位于网页之上。
+        string signature = string.Join(",", popups);
+        if (force || signature != lastPopupRaiseSignature ||
+            (DateTime.UtcNow - lastPopupRaiseUtc).TotalMilliseconds > 150)
+        {
+            for (int i = popups.Count - 1; i >= 0; i--)
+                SetWindowPos(popups[i], IntPtr.Zero, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            lastPopupRaiseSignature = signature;
+            lastPopupRaiseUtc = DateTime.UtcNow;
+        }
         return popups.Count > 0 ? popups[0] : insertAfter;
+    }
+
+    // 弹层出现时抓取一次快照并隐藏宿主一次；关闭后经过短暂迟滞再恢复实时网页，
+    // 消除动画帧与布局抖动引起的 CEF 宿主反复 hide/show。
+    private void EnterOverlaySnapshot()
+    {
+        EnsurePageSnapshot();
+        if (cefPageSnapshot == null)
+        {
+            cefOverlaySuppressed = true;
+            SetCefHostFormBounds(0, 0, 1, 1, false);
+            return;
+        }
+        if (cefOverlaySuppressed)
+        {
+            cefPageSnapshot.Visibility = Visibility.Visible;
+            return;
+        }
+        cefOverlaySuppressed = true;
+        lastOverlayClearUtc = DateTime.MinValue;
+        cefPageSnapshot.Visibility = Visibility.Visible;
+        if (!CapturePageSnapshot())
+            SetCefHostFormBounds(0, 0, 1, 1, false);
     }
 
     private void UpdateCefHostBounds()
     {
-        if (cefHostForm == null || cefParentHwnd == IntPtr.Zero) return;
+        if (cefHostForm == null || cefParentHwnd == IntPtr.Zero || updatingCefBounds) return;
+        updatingCefBounds = true;
         try
         {
             // 仅初次进入动画期间不显示网页。
@@ -238,6 +307,7 @@ public sealed partial class MainWindow
             {
                 SetCefHostFormBounds(0, 0, 1, 1, false);
                 if (cefPageSnapshot != null) cefPageSnapshot.Visibility = Visibility.Collapsed;
+                cefOverlaySuppressed = false;
                 return;
             }
             var xamlRoot = PageArea?.XamlRoot;
@@ -245,26 +315,25 @@ public sealed partial class MainWindow
                 ? Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot)
                 : null;
             int popupCount = popups?.Count ?? 0;
-            bool hasInWindowPopup = false;
-            if (popups != null)
+            // 先把所有独立弹层窗口（含“更多工具”二级子菜单）提升到 CEF 宿主之上。
+            IntPtr topOverlay = RaiseXamlPopupsAboveCefHost(cefHostForm.Handle);
+            // 统一策略：只要 XamlRoot 存在任何弹层（设置、关于我们、菜单、下拉、建议层），
+            // 就隐藏 CEF 宿主并用网页快照垫底，不再按视觉树类型猜测是否独立窗口，
+            // 避免设置/关于我们等内容被网页遮挡。宿主保持真实边界，关闭后经迟滞恢复，不会跳动。
+            if (popupCount > 0 || SuggestLayer?.Visibility == Visibility.Visible)
             {
-                foreach (var popup in popups)
-                    if (!IsIndependentPopupVisual(popup.Child)) { hasInWindowPopup = true; break; }
-            }
-            // 地址栏建议层与模态对话框绘制在主窗口 XAML 表面，会被 CEF 顶层窗口遮住；
-            // 显示这些浮层时用网页快照垫底并暂隐 CEF 宿主，保证浮层完整可见且网页不消失，关闭后立即恢复实时网页。
-            if (hasInWindowPopup || SuggestLayer?.Visibility == Visibility.Visible)
-            {
-                EnsurePageSnapshot();
-                if (cefPageSnapshot != null)
-                {
-                    if ((DateTime.UtcNow - lastSnapshotUtc).TotalMilliseconds > SnapshotIntervalMs)
-                        CapturePageSnapshot();
-                    cefPageSnapshot.Visibility = Visibility.Visible;
-                }
-                SetCefHostFormBounds(0, 0, 1, 1, false);
+                EnterOverlaySnapshot();
                 return;
             }
+            if (cefOverlaySuppressed)
+            {
+                if (lastOverlayClearUtc == DateTime.MinValue)
+                    lastOverlayClearUtc = DateTime.UtcNow;
+                else if ((DateTime.UtcNow - lastOverlayClearUtc).TotalMilliseconds < 140)
+                    return;
+            }
+            cefOverlaySuppressed = false;
+            lastOverlayClearUtc = DateTime.MinValue;
             if (cefPageSnapshot != null) cefPageSnapshot.Visibility = Visibility.Collapsed;
 
             var point = PageArea.TransformToVisual(RootGrid).TransformPoint(new Windows.Foundation.Point(0, 0));
@@ -275,18 +344,19 @@ public sealed partial class MainWindow
             ClientToScreen(cefParentHwnd, ref clientOrigin);
             int x = clientOrigin.X + (int)Math.Round(point.X * dpi);
             int y = clientOrigin.Y + (int)Math.Round(point.Y * dpi);
-            // 下载侧边栏覆盖在 PageArea 右侧，收窄浏览器宿主。
+            // 右侧抽屉（下载 / 历史 / AI）覆盖在 PageArea 右侧，统一收窄浏览器宿主，避免抽屉被 CEF 顶层窗口遮挡。
             double availableWidth = PageArea.ActualWidth;
-            if (downloadSidebarOpen && downloadSidebar != null)
-                availableWidth = Math.Max(0, availableWidth - downloadSidebar.ActualWidth);
+            double sidebarWidth = ActiveSidebarWidth;
+            if (sidebarWidth > 0)
+                availableWidth = Math.Max(0, availableWidth - sidebarWidth);
             int w = Math.Max(1, (int)Math.Round(availableWidth * dpi));
             int h = Math.Max(1, (int)Math.Round(PageArea.ActualHeight * dpi));
             SetCefHostFormBounds(x, y, w, h, true);
-            if ((DateTime.UtcNow - lastSnapshotUtc).TotalMilliseconds > SnapshotIntervalMs)
-                CapturePageSnapshot();
+            // 正常浏览时不截屏：PrintWindow/CopyFromScreen + PNG 写盘会让 UI 线程每 2.5 秒卡顿一次，
+            // 截图只在浮层/对话框打开需要垫底时按需执行，避免影响页面加载与渲染稳定性。
 
             // XAML 弹层先叠到主网页宿主之上，扩展 popup 网页再叠到弹层卡片内容区之上；网页本身始终可见。
-            IntPtr topOverlay = popupCount > 0
+            topOverlay = popupCount > 0
                 ? RaiseXamlPopupsAboveCefHost(cefHostForm.Handle)
                 : cefHostForm.Handle;
             if (cefPopupForm != null && cefPopupVisible)
@@ -296,6 +366,7 @@ public sealed partial class MainWindow
             }
         }
         catch (Exception ex) { AppLog.Write("CEF-HOST", "计算宿主位置失败：" + ex.Message); }
+        finally { updatingCefBounds = false; }
     }
 
     internal Microsoft.UI.Xaml.XamlRoot PageXamlRoot => PageArea?.XamlRoot;
@@ -406,9 +477,12 @@ public sealed partial class MainWindow
             {
                 var pt = cefPopupAnchor.TransformToVisual(RootGrid).TransformPoint(new Windows.Foundation.Point(0, 0));
                 double dpi = Math.Max(96, GetDpiForWindow(cefPopupHwnd)) / 96.0;
-                GetWindowRect(cefPopupHwnd, out var win);
-                int left = win.Left + (int)Math.Round(pt.X * dpi);
-                int top = win.Top + (int)Math.Round(pt.Y * dpi);
+                // 与 CEF 宿主一致使用客户区原点（GetWindowRect 包含 WinUI 不可见 resize 边框，
+                // 最大化时会导致扩展弹层与工具栏图标错位、点击外部判定偏移）。
+                var clientOrigin = new WinPoint { X = 0, Y = 0 };
+                ClientToScreen(cefPopupHwnd, ref clientOrigin);
+                int left = clientOrigin.X + (int)Math.Round(pt.X * dpi);
+                int top = clientOrigin.Y + (int)Math.Round(pt.Y * dpi);
                 int right = left + (int)Math.Round(Math.Max(1, cefPopupAnchor.ActualWidth) * dpi);
                 int bottom = top + (int)Math.Round(Math.Max(1, cefPopupAnchor.ActualHeight) * dpi);
                 if (point.X >= left - 4 && point.X <= right + 4 && point.Y >= top - 4 && point.Y <= bottom + 4) return true;
@@ -491,12 +565,13 @@ public sealed partial class MainWindow
         {
             var point = cefPopupAnchor.TransformToVisual(RootGrid).TransformPoint(new Windows.Foundation.Point(0, 0));
             double dpi = Math.Max(96, GetDpiForWindow(cefPopupHwnd)) / 96.0;
-            GetWindowRect(cefPopupHwnd, out var winRect);
+            var clientOrigin = new WinPoint { X = 0, Y = 0 };
+            ClientToScreen(cefPopupHwnd, ref clientOrigin);
             const double cardW = 360, cardH = 440;
             double left = Math.Max(4, Math.Min(point.X + cefPopupAnchor.ActualWidth - cardW, RootGrid.ActualWidth - cardW - 4));
             double top = Math.Max(4, Math.Min(point.Y + cefPopupAnchor.ActualHeight + 4, RootGrid.ActualHeight - cardH - 4));
-            int x = winRect.Left + (int)Math.Round(left * dpi);
-            int y = winRect.Top + (int)Math.Round(top * dpi);
+            int x = clientOrigin.X + (int)Math.Round(left * dpi);
+            int y = clientOrigin.Y + (int)Math.Round(top * dpi);
             int w = Math.Max(1, (int)Math.Round(cardW * dpi));
             int h = Math.Max(1, (int)Math.Round(cardH * dpi));
             if (!cefPopupVisible) { cefPopupForm.Show(); cefPopupVisible = true; }

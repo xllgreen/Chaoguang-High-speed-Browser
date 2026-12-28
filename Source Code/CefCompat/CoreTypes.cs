@@ -169,6 +169,7 @@ public sealed class CoreWebView2Settings
 
 public sealed class CoreWebView2Cookie
 {
+    public string Url { get; set; } = "";
     public string Name { get; set; } = "";
     public string Value { get; set; } = "";
     public string Domain { get; set; } = "";
@@ -200,6 +201,68 @@ public sealed class CoreWebView2CookieManager
         }
         catch (Exception ex) { AppLog.Write("CEF-COOKIE", "读取 Cookie 失败：" + ex.Message); }
         return result;
+    }
+
+    /// <summary>枚举整个 request context 的 Cookie（chrome.cookies.getAll 无 url 过滤时使用）。</summary>
+    public async Task<IReadOnlyList<CoreWebView2Cookie>> GetAllCookiesAsync()
+    {
+        var result = new List<CoreWebView2Cookie>();
+        try
+        {
+            var manager = Manager;
+            if (manager == null) return result;
+            var collector = new CookieCollector(result);
+            manager.VisitAllCookies(collector);
+            await collector.Completion.Task;
+        }
+        catch (Exception ex) { AppLog.Write("CEF-COOKIE", "枚举 Cookie 失败：" + ex.Message); }
+        return result;
+    }
+
+    public async Task<bool> SetCookieAsync(CoreWebView2Cookie cookie)
+    {
+        if (cookie == null || string.IsNullOrWhiteSpace(cookie.Url)) return false;
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var manager = Manager;
+            if (manager == null) return false;
+            var native = new CefSharp.Cookie
+            {
+                Name = cookie.Name,
+                Value = cookie.Value,
+                Domain = cookie.Domain,
+                Path = string.IsNullOrEmpty(cookie.Path) ? "/" : cookie.Path,
+                Expires = cookie.Expires,
+                Secure = cookie.IsSecure,
+                HttpOnly = cookie.IsHttpOnly,
+                SameSite = MapSameSite(cookie.SameSite)
+            };
+            manager.SetCookie(cookie.Url, native, new SetCookieCallback(completion));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("CEF-COOKIE", "设置 Cookie 失败：" + ex.Message);
+            return false;
+        }
+        return await completion.Task;
+    }
+
+    private static CefSharp.Enums.CookieSameSite MapSameSite(string value) => (value ?? "").ToLowerInvariant() switch
+    {
+        "strict" => CefSharp.Enums.CookieSameSite.StrictMode,
+        "no_restriction" or "none" => CefSharp.Enums.CookieSameSite.NoRestriction,
+        "unspecified" or "" => CefSharp.Enums.CookieSameSite.Unspecified,
+        _ => CefSharp.Enums.CookieSameSite.LaxMode
+    };
+
+    private sealed class SetCookieCallback : ISetCookieCallback
+    {
+        private readonly TaskCompletionSource<bool> completion;
+        public SetCookieCallback(TaskCompletionSource<bool> completion) => this.completion = completion;
+        public bool IsDisposed { get; private set; }
+        public void OnComplete(bool success) { completion.TrySetResult(success); Dispose(); }
+        public void Dispose() { IsDisposed = true; completion.TrySetResult(false); }
     }
 
     public void DeleteAllCookies()
@@ -413,9 +476,11 @@ public sealed class CoreWebView2Environment
                 // 其余后台节流保持开启，配合 5 分钟标签休眠降低后台 CPU / 内存占用。
                 settings.CefCommandLineArgs["disable-features"] = "CalculateNativeWinOcclusion";
                 settings.CefCommandLineArgs["disable-backgrounding-occluded-windows"] = "1";
-                // 同站点共享渲染进程并限制单页 V8 堆，减少多标签内存占用。
-                settings.CefCommandLineArgs["process-per-site"] = "1";
-                settings.CefCommandLineArgs["js-flags"] = "--max-old-space-size=512";
+                // 与 Edge 一致使用按站点实例隔离的渲染进程：不再启用 --process-per-site，
+                // 避免某个页面/iframe 崩溃时连带杀死同域名的所有标签页；
+                // 也不再硬限制 V8 堆为 512MB，防止大型网页触发 OOM 白屏。
+                settings.CefCommandLineArgs.Remove("process-per-site");
+                settings.CefCommandLineArgs.Remove("js-flags");
                 // 有上限的磁盘缓存加速重复访问，同时禁止后台网络请求抢占前台带宽。
                 settings.CefCommandLineArgs["disk-cache-size"] = "209715200";
                 settings.CefCommandLineArgs["disable-background-networking"] = "1";

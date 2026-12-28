@@ -54,4 +54,27 @@ public sealed partial class DesktopDownloadPage : Page
         try { var item = Item(sender); if (string.IsNullOrWhiteSpace(item?.ResultPath)) return; var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(item.ResultPath)); await Launcher.LaunchFolderAsync(folder); }
         catch (Exception ex) { await MainWindow.Current?.ShowMessageAsync("无法打开下载文件夹", ex.Message); }
     }
+
+    private async void ClearCompleted_Click(object sender, RoutedEventArgs e)
+    {
+        int count = DownloadManager.Items.Count(i => i.ProgressVisible == Visibility.Collapsed);
+        if (count == 0) return;
+        var xamlRoot = MainWindow.Current?.Content?.XamlRoot ?? this.XamlRoot;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = "清空已完成下载记录",
+            Content = "确定从列表中移除 " + count + " 条已完成 / 已结束的下载记录吗？已下载的文件不会被删除。",
+            PrimaryButtonText = "清空",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+        try
+        {
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        catch (Exception ex) { await MainWindow.Current?.ShowMessageAsync("无法清空记录", ex.Message); return; }
+        DownloadManager.ClearCompletedRecords();
+        EmptyHint.Visibility = DownloadManager.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
 }

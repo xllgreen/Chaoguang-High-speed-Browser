@@ -25,7 +25,7 @@ public sealed class CefExtensionBackgroundHost : IDisposable
     {
         try
         {
-            form = new Form
+            form = new HiddenBackgroundForm
             {
                 ShowInTaskbar = false,
                 FormBorderStyle = FormBorderStyle.None,
@@ -87,6 +87,12 @@ public sealed class CefExtensionBackgroundHost : IDisposable
         try { form?.Close(); form?.Dispose(); } catch { }
         browser = null;
         form = null;
+    }
+
+    // 后台页只为创建 Win32 句柄短暂 Show，不能抢走主窗口焦点或出现在任务切换中。
+    private sealed class HiddenBackgroundForm : Form
+    {
+        protected override bool ShowWithoutActivation => true;
     }
 
     private sealed class BackgroundRequestHandler : RequestHandler

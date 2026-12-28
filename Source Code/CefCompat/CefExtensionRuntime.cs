@@ -236,17 +236,27 @@ public sealed class CefExtensionRuntime
 
     private static void EnsureBackground(CefExtensionInfo ext)
     {
+        CefExtensionBackgroundHost host = null;
         lock (Sync)
         {
             if (Backgrounds.ContainsKey(ext.Id)) return;
             try
             {
-                var host = new CefExtensionBackgroundHost(ext);
+                host = new CefExtensionBackgroundHost(ext);
                 Backgrounds[ext.Id] = host;
-                host.Start();
-                AppLog.Write("CEF-EXT", "已启动后台上下文 " + ext.Name + "（MV" + ext.ManifestVersion + "）");
             }
-            catch (Exception ex) { AppLog.Write("CEF-EXT", "启动后台上下文失败：" + ex.Message); }
+            catch (Exception ex) { AppLog.Write("CEF-EXT", "创建后台上下文失败：" + ex.Message); return; }
+        }
+        // 创建 WinForms 后台窗体可能耗时，必须在 Sync 锁外执行，避免阻塞 CEF IO 线程上的请求判定。
+        try
+        {
+            host.Start();
+            AppLog.Write("CEF-EXT", "已启动后台上下文 " + ext.Name + "（MV" + ext.ManifestVersion + "）");
+        }
+        catch (Exception ex)
+        {
+            lock (Sync) Backgrounds.Remove(ext.Id);
+            AppLog.Write("CEF-EXT", "启动后台上下文失败：" + ex.Message);
         }
     }
 
@@ -330,7 +340,7 @@ public sealed class CefExtensionRuntime
     private static readonly Dictionary<string, string> ContextModes = new(StringComparer.Ordinal);
 
     /// <summary>向该扩展所有已注册的 JS 上下文广播事件（存储变更、消息、端口、定时器等）。</summary>
-    private static void Broadcast(string extId, object payload, IWebBrowser exclude = null, string excludeCtx = null,
+    public static void Broadcast(string extId, object payload, IWebBrowser exclude = null, string excludeCtx = null,
         Func<string, string, bool> contextFilter = null)
     {
         if (string.IsNullOrEmpty(extId)) return;
@@ -511,52 +521,99 @@ public sealed class CefExtensionRuntime
                 preflight.Headers["Access-Control-Allow-Private-Network"] = "true";
                 return preflight;
             }
-            using var req = new HttpRequestMessage(new HttpMethod(request.Method ?? "GET"), url);
+            // 在 CEF IO 线程同步 HttpClient.SendAsync 会阻塞所有标签页的请求；
+            // 改为异步 ResourceHandler，在后台任务完成网络请求后再 Continue 回调。
+            string method = request.Method ?? "GET";
             var headers = request.Headers;
-            if (headers != null)
-                foreach (string key in headers.AllKeys)
-                {
-                    if (string.IsNullOrEmpty(key) || key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                        key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
-                        key.Equals("Origin", StringComparison.OrdinalIgnoreCase)) continue;
-                    string val = headers[key];
-                    if (!string.IsNullOrEmpty(val)) req.Headers.TryAddWithoutValidation(key, val);
-                }
+            string[][] headerCopy = headers != null
+                ? headers.AllKeys.Where(k => !string.IsNullOrEmpty(k)).Select(k => new[] { k, headers[k] ?? "" }).ToArray()
+                : Array.Empty<string[]>();
             var body = new MemoryStream();
             if (request.PostData?.Elements != null)
                 foreach (var element in request.PostData.Elements)
                     if (element?.Bytes != null) body.Write(element.Bytes, 0, element.Bytes.Length);
-            if (body.Length > 0)
-            {
-                body.Position = 0;
-                req.Content = new StreamContent(body);
-                foreach (string key in headers?.AllKeys ?? Array.Empty<string>())
-                    if (key != null && key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
-                        req.Content.Headers.TryAddWithoutValidation(key, headers[key]);
-            }
-            using var resp = FetchClient.SendAsync(req).ConfigureAwait(false).GetAwaiter().GetResult();
-            byte[] bytes = resp.Content == null ? Array.Empty<byte>() : resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-            var handler = new ResourceHandler(resp.Content?.Headers?.ContentType?.MediaType ?? "application/octet-stream",
-                new MemoryStream(bytes), autoDisposeStream: true, resp.Content?.Headers?.ContentType?.CharSet ?? "UTF-8")
-            {
-                StatusCode = (int)resp.StatusCode,
-                StatusText = resp.ReasonPhrase ?? "OK",
-                ResponseLength = bytes.Length
-            };
-            handler.Headers["Access-Control-Allow-Origin"] = "*";
-            handler.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-            handler.Headers["Access-Control-Allow-Headers"] = "*";
-            handler.Headers["Access-Control-Allow-Private-Network"] = "true";
-            foreach (var h in resp.Headers)
-                if (h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
-                    h.Key.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase))
-                    handler.Headers[h.Key] = string.Join(", ", h.Value);
-            return handler;
+            return new AsyncFetchResourceHandler(url, method, headerCopy, body.ToArray());
         }
         catch (Exception ex)
         {
             AppLog.Write("CEF-EXT", "后台 fetch 转发失败：" + ex.Message + " url=" + request?.Url);
             return null;
+        }
+    }
+
+    private sealed class AsyncFetchResourceHandler : ResourceHandler
+    {
+        private readonly string url;
+        private readonly string method;
+        private readonly string[][] headers;
+        private readonly byte[] postBody;
+
+        public AsyncFetchResourceHandler(string url, string method, string[][] headers, byte[] postBody)
+            : base("application/octet-stream", new MemoryStream(), autoDisposeStream: true, "UTF-8")
+        {
+            this.url = url;
+            this.method = method;
+            this.headers = headers;
+            this.postBody = postBody;
+        }
+
+        public override CefReturnValue ProcessRequestAsync(IRequest request, ICallback callback)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(new HttpMethod(method), url);
+                    foreach (var kv in headers)
+                    {
+                        string key = kv[0];
+                        if (key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Origin", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!string.IsNullOrEmpty(kv[1])) req.Headers.TryAddWithoutValidation(key, kv[1]);
+                    }
+                    if (postBody.Length > 0)
+                    {
+                        req.Content = new ByteArrayContent(postBody);
+                        foreach (var kv in headers)
+                            if (kv[0].StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
+                                req.Content.Headers.TryAddWithoutValidation(kv[0], kv[1]);
+                    }
+                    using var resp = await FetchClient.SendAsync(req).ConfigureAwait(false);
+                    byte[] bytes = resp.Content == null
+                        ? Array.Empty<byte>()
+                        : await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    MimeType = resp.Content?.Headers?.ContentType?.MediaType ?? "application/octet-stream";
+                    Charset = resp.Content?.Headers?.ContentType?.CharSet ?? "UTF-8";
+                    StatusCode = (int)resp.StatusCode;
+                    StatusText = resp.ReasonPhrase ?? "OK";
+                    Stream = new MemoryStream(bytes);
+                    ResponseLength = bytes.Length;
+                    Headers["Access-Control-Allow-Origin"] = "*";
+                    Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                    Headers["Access-Control-Allow-Headers"] = "*";
+                    Headers["Access-Control-Allow-Private-Network"] = "true";
+                    foreach (var h in resp.Headers)
+                        if (h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
+                            h.Key.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase))
+                            Headers[h.Key] = string.Join(", ", h.Value);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write("CEF-EXT", "后台 fetch 转发失败：" + ex.Message + " url=" + url);
+                    MimeType = "text/plain";
+                    StatusCode = 502;
+                    StatusText = "Bad Gateway";
+                    Stream = new MemoryStream(Array.Empty<byte>());
+                    ResponseLength = 0;
+                }
+                finally
+                {
+                    try { callback.Continue(); } catch { }
+                    try { callback.Dispose(); } catch { }
+                }
+            });
+            return CefReturnValue.Continue;
         }
     }
 
@@ -587,6 +644,12 @@ public sealed class CefExtensionRuntime
                 "ext-webrequest" => "webRequest",
                 "ext-script" => "scripting",
                 "ext-dnr" => "declarativeNetRequest",
+                "ext-history" => "history",
+                "ext-browsingData" => "browsingData",
+                "ext-cookies" => "cookies",
+                "ext-downloads" => "downloads",
+                "ext-topSites" => "topSites",
+                "ext-search" => "search",
                 _ => null
             };
             if (requiredPermission != null && !IsPermissionGranted(id, requiredPermission))
@@ -1062,6 +1125,135 @@ public sealed class CefExtensionRuntime
                     string portId = GetStr(root, "portId") ?? "";
                     lock (Sync) PortRoutes.Remove(id + "|" + portId);
                     Broadcast(id, new { t = "ext-port-disconnect", extId = id, portId });
+                    break;
+                }
+                case "ext-history":
+                {
+                    string op = GetStr(root, "op") ?? "search";
+                    var payload = root.TryGetProperty("payload", out var hp) ? hp : default;
+                    object result = null;
+                    if (op == "search")
+                    {
+                        string text = GetStr(payload, "text") ?? "";
+                        int max = GetInt(payload, "maxResults");
+                        result = MainWindow.Current?.GetExtensionHistoryItems(text, max < 0 ? 100 : max) ?? Array.Empty<object>();
+                    }
+                    else if (op == "deleteUrl")
+                    {
+                        string url = GetStr(payload, "url");
+                        if (!string.IsNullOrEmpty(url))
+                        {
+                            MainWindow.Current?.DeleteExtensionHistoryItem(url);
+                            Broadcast(id, new { t = "ext-history-deleted", extId = id, url });
+                        }
+                    }
+                    else if (op == "deleteRange")
+                    {
+                        DateTime? start = TimeMs(payload, "startTime") ?? TimeMs(payload, "since");
+                        DateTime? end = TimeMs(payload, "endTime") ?? TimeMs(payload, "until");
+                        MainWindow.Current?.DeleteExtensionHistoryItem(null, start, end);
+                    }
+                    else if (op == "deleteAll")
+                    {
+                        MainWindow.Current?.ClearExtensionHistoryItems();
+                    }
+                    else if (op == "getVisits")
+                    {
+                        string url = GetStr(payload, "url");
+                        var items = MainWindow.Current?.GetExtensionHistoryItems(url, 100) ?? Array.Empty<object>();
+                        result = items.Length > 0 ? items : Array.Empty<object>();
+                    }
+                    Reply(source, frame, id, seq, result);
+                    break;
+                }
+                case "ext-topSites":
+                {
+                    Reply(source, frame, id, seq, MainWindow.Current?.GetExtensionTopSites() ?? Array.Empty<object>());
+                    break;
+                }
+                case "ext-search":
+                {
+                    var payload = root.TryGetProperty("payload", out var sp) ? sp : default;
+                    MainWindow.Current?.OpenExtensionSearch(GetStr(payload, "text"), GetStr(payload, "disposition"));
+                    Reply(source, frame, id, seq, new { });
+                    break;
+                }
+                case "ext-browsingData":
+                {
+                    string optionsJson = root.TryGetProperty("options", out var bo) ? bo.GetRawText() : "{}";
+                    string typesJson = root.TryGetProperty("dataTypes", out var bt) ? bt.GetRawText() : "{}";
+                    string replyKey = currentReplyTarget ?? OutboxKey(id, "");
+                    _ = Task.Run(async () =>
+                    {
+                        try { await MainWindow.Current.ClearExtensionBrowsingDataAsync(optionsJson, typesJson); }
+                        catch (Exception ex) { AppLog.Write("CEF-EXT", "清理浏览数据异常：" + ex.Message); }
+                        EnqueueTo(replyKey, JsonSerializer.Serialize(new { t = "ext-reply", extId = id, seq, data = (object)null }));
+                    });
+                    break;
+                }
+                case "ext-cookies":
+                {
+                    string op = GetStr(root, "op") ?? "getAll";
+                    var payload = root.TryGetProperty("payload", out var cp) ? cp : default;
+                    string url = GetStr(payload, "url");
+                    string name = GetStr(payload, "name");
+                    string replyKey = currentReplyTarget ?? OutboxKey(id, "");
+                    if (op == "get" || op == "getAll")
+                    {
+                        var cookies = MainWindow.Current?.GetExtensionCookies(url, name) ?? Array.Empty<object>();
+                        Reply(source, frame, id, seq, op == "get" ? (cookies.Length > 0 ? cookies[0] : null) : cookies);
+                    }
+                    else if (op == "remove" || op == "removeAll")
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            try { await MainWindow.Current.DeleteExtensionCookiesAsync(url, name); }
+                            catch (Exception ex) { AppLog.Write("CEF-EXT", "删除 Cookie 异常：" + ex.Message); }
+                            Broadcast(id, new { t = "ext-cookies-changed", extId = id, url = url ?? "", name = name ?? "", removed = true });
+                            EnqueueTo(replyKey, JsonSerializer.Serialize(new { t = "ext-reply", extId = id, seq, data = (object)null }));
+                        });
+                    }
+                    else if (op == "set")
+                    {
+                        var details = new Dictionary<string, object>();
+                        if (payload.ValueKind == JsonValueKind.Object)
+                            foreach (var p in payload.EnumerateObject())
+                                details[p.Name] = p.Value.ValueKind switch
+                                {
+                                    JsonValueKind.String => p.Value.GetString(),
+                                    JsonValueKind.True => true,
+                                    JsonValueKind.False => false,
+                                    JsonValueKind.Number => p.Value.TryGetDouble(out var d) ? d : 0.0,
+                                    _ => null
+                                };
+                        _ = Task.Run(async () =>
+                        {
+                            bool ok = false;
+                            try { ok = await MainWindow.Current.SetExtensionCookieAsync(details); }
+                            catch (Exception ex) { AppLog.Write("CEF-EXT", "设置 Cookie 异常：" + ex.Message); }
+                            EnqueueTo(replyKey, JsonSerializer.Serialize(new { t = "ext-reply", extId = id, seq, data = ok ? details : (object)null }));
+                        });
+                    }
+                    else Reply(source, frame, id, seq, new { });
+                    break;
+                }
+                case "ext-downloads":
+                {
+                    string op = GetStr(root, "op") ?? "search";
+                    var payload = root.TryGetProperty("payload", out var dp) ? dp : default;
+                    object result = null;
+                    if (op == "search")
+                    {
+                        string query = GetStr(payload, "query");
+                        int max = GetInt(payload, "maxResults");
+                        result = DownloadManager.GetHistoryItems(query, max < 0 ? 100 : max);
+                    }
+                    else if (op == "erase")
+                    {
+                        MainWindow.Current?.DispatcherQueue.TryEnqueue(() => DownloadManager.ClearHistory());
+                        result = true;
+                    }
+                    Reply(source, frame, id, seq, result);
                     break;
                 }
                 case "ext-permissions":
@@ -1560,12 +1752,13 @@ public sealed class CefExtensionRuntime
     }
 
     /// <summary>按 MV3 DNR 与 MV2 webRequest 计算拦截、重定向、协议升级与请求头修改决策。</summary>
-    public static CefExtensionDnrDecision EvaluateRequestEx(string url, string method, string resourceType, string initiator)
+    public static CefExtensionDnrDecision EvaluateRequestEx(string url, string method, string resourceType, string initiator, string tabUrl = null)
     {
         var result = new CefExtensionDnrDecision();
         if (string.IsNullOrWhiteSpace(url)) return result;
         string requestHost = "";
         try { requestHost = new Uri(url).Host.ToLowerInvariant(); } catch { }
+        string accessUrl = tabUrl ?? initiator ?? url;
         foreach (var ext in CefExtensionEngine.Extensions)
         {
             if (!ext.Enabled || ext.Id == null) continue;
@@ -1575,7 +1768,8 @@ public sealed class CefExtensionRuntime
                 QueueWarmUpRules();
                 continue;
             }
-            if (!MainWindow.Current?.IsCefExtensionAllowedOnSite(ext.Id, url) == true) continue;
+            // Edge 规则：扩展网站访问权限按标签页主页面生效，覆盖页面内全部子资源请求。
+            if (!MainWindow.Current?.IsCefExtensionAllowedOnSite(ext.Id, accessUrl) == true) continue;
 
             CompiledDnrRule winner = null;
             void Consider(IEnumerable<CompiledDnrRule> rules)
@@ -1633,7 +1827,7 @@ public sealed class CefExtensionRuntime
     }
 
     /// <summary>将 webRequest 监听事件广播给已注册该阶段的扩展上下文。</summary>
-    public static void NotifyWebRequest(string stage, string url, string method, string resourceType, int statusCode, string error)
+    public static void NotifyWebRequest(string stage, string url, string method, string resourceType, int statusCode, string error, string tabUrl = null)
     {
         if (string.IsNullOrWhiteSpace(url)) return;
         List<string> targets;
@@ -1644,26 +1838,34 @@ public sealed class CefExtensionRuntime
                     (h.Types.Count == 0 || h.Types.Contains(resourceType, StringComparer.OrdinalIgnoreCase)) &&
                     CefExtensionEngine.MatchPattern(h.UrlPattern, url))).ToList();
         }
+        string accessUrl = tabUrl ?? url;
         foreach (var extId in targets)
+        {
+            if (MainWindow.Current != null && !MainWindow.Current.IsCefExtensionAllowedOnSite(extId, accessUrl)) continue;
             Broadcast(extId, new
             {
                 t = "webrequest", extId, stage, url, method, type = resourceType, tabId = 0,
                 statusCode, error
             });
+        }
     }
 
     /// <summary>取得 blocking onHeadersReceived 注册者希望追加的响应头。</summary>
-    public static List<(string Name, string Value)> GetResponseHeaderMods(string url, string resourceType)
+    public static List<(string Name, string Value)> GetResponseHeaderMods(string url, string resourceType, string tabUrl = null)
     {
         var result = new List<(string, string)>();
+        string accessUrl = tabUrl ?? url;
         lock (Sync)
         {
-            foreach (var hooks in WebRequestHooks.Values)
-                foreach (var hook in hooks)
+            foreach (var kv in WebRequestHooks)
+            {
+                if (MainWindow.Current != null && !MainWindow.Current.IsCefExtensionAllowedOnSite(kv.Key, accessUrl)) continue;
+                foreach (var hook in kv.Value)
                     if (hook.Stage == "onHeadersReceived" && hook.Blocking &&
                         (hook.Types.Count == 0 || hook.Types.Contains(resourceType, StringComparer.OrdinalIgnoreCase)) &&
                         CefExtensionEngine.MatchPattern(hook.UrlPattern, url))
                         result.AddRange(hook.ResponseHeaders);
+            }
         }
         return result;
     }
@@ -1673,4 +1875,44 @@ public sealed class CefExtensionRuntime
 
     private static int GetInt(JsonElement obj, string name) =>
         obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : -1;
+
+    private static DateTime? TimeMs(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out var v)) return null;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && d > 0)
+            return DateTimeOffset.FromUnixTimeMilliseconds((long)d).LocalDateTime;
+        if (v.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(v.GetString(), out var parsed))
+            return parsed.LocalDateTime;
+        return null;
+    }
+
+    /// <summary>浏览器记录一条历史时通知拥有 history 权限的扩展（chrome.history.onVisited）。</summary>
+    public static void FireHistoryVisited(string url, string title)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(url) || url == "about:blank") return;
+            var item = new
+            {
+                url,
+                title = title ?? "",
+                lastVisitTime = new DateTimeOffset(DateTime.UtcNow).ToUnixTimeMilliseconds(),
+                visitCount = 1,
+                typedCount = 0,
+                id = SuffixHashCore(url)
+            };
+            foreach (var ext in CefExtensionEngine.Extensions)
+            {
+                if (!ext.Enabled || !IsPermissionGranted(ext.Id, "history")) continue;
+                Broadcast(ext.Id, new { t = "ext-history-visited", extId = ext.Id, item });
+            }
+        }
+        catch { }
+    }
+
+    private static string SuffixHashCore(string value)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        return System.Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(value ?? ""))).Substring(0, 16).ToLowerInvariant();
+    }
 }

@@ -10,7 +10,7 @@
 - 问题反馈 / 功能建议：[GitHub Issues](https://github.com/xllgreen/Chaoguang-High-speed-Browser/issues) · [Gitee Issues](https://gitee.com/xll04/chaoguang-high-speed-browser/issues)
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 
-> v1.0.3 已在 GitHub / Gitee 正式发布；当前版本为 **v2.0.1（内部项目名称 Annual）**，保留上一版本全部功能并新增科技感首次进入动画、精简首屏与界面语言设置。应用内“检查更新”可在 GitHub / Gitee / GitCode 三个官方下载源之间切换，并与对应 Release 对齐。
+> v1.0.3 已在 GitHub / Gitee 正式发布；当前版本为 **v3.0.0（内部项目名称 lithium）**，保留上一版本全部功能并新增科技感首次进入动画、精简首屏与界面语言设置。应用内“检查更新”可在 GitHub / Gitee / GitCode 三个官方下载源之间切换，并与对应 Release 对齐。
 >
 > 内核说明：v1.0.3 起桌面版改用独立 CEF（Chromium Embedded Framework）内核，不再依赖 WebView2 Runtime。内置 CEF 扩展引擎支持 CRX 解包、`manifest.json` content_scripts 注入、`chrome-extension://` 资源服务与常用 `chrome.*` API，内置 NovaBay CRX 与 `.crx` 导入均可使用；同时支持 MV2（background.scripts / background.page、webRequest）与 MV3（service_worker、declarativeNetRequest）清单与后台上下文，页面增强也可使用「用户脚本与网址改写」（默认全局允许）。
 
@@ -61,7 +61,7 @@
 
 - 发布版为 **win-x64 自包含**包：已内置 .NET 8 与 Windows App Runtime，目标机器无需单独安装这两个运行时。
 - **无需 WebView2 Runtime**：已内置独立 CEF（Chromium Embedded Framework）原生运行时（`libcef.dll`、`CefSharp.BrowserSubprocess.exe` 等），与系统 Edge / WebView2 完全隔离。
-- **安装包（推荐）**：在 Release 资产中下载 `ChaoguangBrowser-Setup-2.0.1.exe`，双击按向导安装即可（由 Inno Setup 生成，支持选择安装目录、创建开始菜单快捷方式与卸载）。安装包目前**未做代码签名**，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点击“更多信息 → 仍要运行”即可继续；若安全软件拦截，请自行核验下载来源后放行。
+- **安装包（推荐）**：在 Release 资产中下载 `ChaoguangBrowser-Setup-3.0.0.exe`，双击按向导安装即可（由 Inno Setup 生成，支持选择安装目录、创建开始菜单快捷方式与卸载）。安装包目前**未做代码签名**，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点击“更多信息 → 仍要运行”即可继续；若安全软件拦截，请自行核验下载来源后放行。
 - **免安装版**：也可下载 / 使用发布文件夹 `ChaoguangBrowser-win-x64/`，解压后直接运行其中的 `Chaoguang.Desktop.exe`，用户数据保存在本地（见下文“数据与隐私”），不写安装注册表、可整目录删除。
 
 ---
@@ -114,7 +114,7 @@ dotnet publish "Source Code/Chaoguang.Desktop.csproj" -c Release `
    ```
 
    也可双击 `Source Code/installer/ChaoguangBrowser.iss` 用 Inno Setup Compiler 打开后编译；同目录的 `build-installer.bat` 末尾有 `pause`，适合在资源管理器中双击运行，不适合非交互自动化。
-4. 成功后安装包输出到 `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<版本>.exe`（当前为 `ChaoguangBrowser-Setup-2.0.1.exe`）。版本号、`AppId`、发布者与默认安装目录等均在 `ChaoguangBrowser.iss` 中配置；**`AppId` 是 Windows 识别同一产品升级的固定标识，正式发布后不要随意更改**。
+4. 成功后安装包输出到 `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<版本>.exe`（当前为 `ChaoguangBrowser-Setup-3.0.0.exe`）。版本号、`AppId`、发布者与默认安装目录等均在 `ChaoguangBrowser.iss` 中配置；**`AppId` 是 Windows 识别同一产品升级的固定标识，正式发布后不要随意更改**。
 
 ### 工程约定
 
@@ -185,7 +185,7 @@ A local-first, open-source Windows desktop browser built with WinUI 3 + CefSharp
 - Terms of use: <https://blog.medicalstu.cn/TermsOfUse.html>
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 
-> Status: v1.0.3 was officially released on GitHub / Gitee; current version is **v2.0.1 (codename Annual)**, preserving all previous features and adding a tech-style first-run intro, a minimal first screen, and interface language selection. The in-app updater can switch between the official GitHub / Gitee / GitCode Releases.
+> Status: v1.0.3 was officially released on GitHub / Gitee; current version is **v3.0.0 (codename lithium)**, preserving all previous features and adding a tech-style first-run intro, a minimal first screen, and interface language selection. The in-app updater can switch between the official GitHub / Gitee / GitCode Releases.
 >
 > Kernel note: since v1.0.3 the desktop app uses an independent CEF (Chromium Embedded Framework) kernel and no longer requires WebView2 Runtime. The built-in CEF extension engine supports CRX unpacking, `manifest.json` content scripts, `chrome-extension://` resources, and common `chrome.*` APIs; the bundled NovaBay CRX and `.crx` import work, with both MV2 (background scripts/pages, webRequest) and MV3 (service workers, declarativeNetRequest) supported. User scripts (globally allowed by default) remain available for page customization.
 
@@ -202,7 +202,7 @@ A local-first, open-source Windows desktop browser built with WinUI 3 + CefSharp
 
 The release is a self-contained **win-x64** package: .NET 8, the Windows App Runtime, and the independent **CEF (Chromium Embedded Framework)** runtime are bundled; no system WebView2 Runtime or Edge installation is required.
 
-- **Installer (recommended)**: download `ChaoguangBrowser-Setup-2.0.1.exe` from the Release assets and run the wizard (generated with Inno Setup; supports choosing the install directory, Start-menu shortcuts and uninstall). The installer is currently **unsigned**, so Windows SmartScreen may warn "Windows protected your PC" on first run—click **More info → Run anyway** to continue; if security software blocks it, verify the download source before allowing it.
+- **Installer (recommended)**: download `ChaoguangBrowser-Setup-3.0.0.exe` from the Release assets and run the wizard (generated with Inno Setup; supports choosing the install directory, Start-menu shortcuts and uninstall). The installer is currently **unsigned**, so Windows SmartScreen may warn "Windows protected your PC" on first run—click **More info → Run anyway** to continue; if security software blocks it, verify the download source before allowing it.
 - **Portable**: or download/use the `ChaoguangBrowser-win-x64/` folder, extract it and run `Chaoguang.Desktop.exe` directly. User data is stored locally (see "Data & privacy"); nothing is written to the install registry and the folder can be deleted as a whole.
 
 ## Build from source
@@ -243,7 +243,7 @@ The published files land in `Source Code/bin/Publish/ChaoguangBrowser-win-x64/`;
    ```
 
    Alternatively, double-click `Source Code/installer/ChaoguangBrowser.iss` to open and compile it in the Inno Setup Compiler. The sibling `build-installer.bat` ends with a `pause`, so it suits double-click use, not non-interactive automation.
-4. On success the installer is written to `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<version>.exe` (currently `ChaoguangBrowser-Setup-2.0.1.exe`). The version, `AppId`, publisher and default install directory are configured in `ChaoguangBrowser.iss`; **do not change `AppId` after release**—it is the fixed identity Windows uses to recognize upgrades of the same product.
+4. On success the installer is written to `Source Code/bin/InstallerOutput/ChaoguangBrowser-Setup-<version>.exe` (currently `ChaoguangBrowser-Setup-3.0.0.exe`). The version, `AppId`, publisher and default install directory are configured in `ChaoguangBrowser.iss`; **do not change `AppId` after release**—it is the fixed identity Windows uses to recognize upgrades of the same product.
 
 Because `EnableDefaultItems=false`, every new `.cs`/`.xaml` file must be registered explicitly with `<Compile Include>` / `<Page Include>` in `Chaoguang.Desktop.csproj`. The current desktop app is a single CefSharp / CEF (independent Chromium) kernel; `legacy-uwp/` is the old UWP codebase kept for reference only.
 

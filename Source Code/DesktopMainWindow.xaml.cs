@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
     private readonly string profilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChaoguangHighSpeedBrowser", "WebView2");
     private readonly List<BrowserTab> browserTabs = new();
     private readonly List<BookmarkItem> bookmarks = new();
+    private readonly List<string> bookmarkFolders = new();
     private readonly List<HistoryItem> history = new();
     private readonly List<string> searchQueries = new();
     private bool initializing;
@@ -67,10 +68,44 @@ public sealed partial class MainWindow : Window
             {
                 ToastText.Text = message;
                 ToastBorder.Visibility = Visibility.Visible;
+                try
+                {
+                    if (ToastTransform != null)
+                    {
+                        var sb = new Storyboard();
+                        AddTimeline(sb, new DoubleAnimation
+                        {
+                            From = 12, To = 0,
+                            Duration = new Duration(TimeSpan.FromMilliseconds(260)),
+                            EasingFunction = new BackEase { Amplitude = 0.45, EasingMode = EasingMode.EaseOut }
+                        }, ToastTransform, "Y");
+                        AddTimeline(sb, new DoubleAnimation
+                        {
+                            From = 0, To = 1,
+                            Duration = new Duration(TimeSpan.FromMilliseconds(180)),
+                            EnableDependentAnimation = true
+                        }, ToastBorder, "Opacity");
+                        sb.Begin();
+                    }
+                }
+                catch { }
                 if (toastTimer == null)
                 {
                     toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-                    toastTimer.Tick += (_, _) => { toastTimer.Stop(); ToastBorder.Visibility = Visibility.Collapsed; };
+                    toastTimer.Tick += (_, _) =>
+                    {
+                        toastTimer.Stop();
+                        try
+                        {
+                            var outBoard = new Storyboard();
+                            if (ToastTransform != null)
+                                AddTimeline(outBoard, new DoubleAnimation { From = 0, To = 8, Duration = new Duration(TimeSpan.FromMilliseconds(140)), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } }, ToastTransform, "Y");
+                            AddTimeline(outBoard, new DoubleAnimation { From = 1, To = 0, Duration = new Duration(TimeSpan.FromMilliseconds(140)), EnableDependentAnimation = true }, ToastBorder, "Opacity");
+                            outBoard.Completed += (_, _) => { ToastBorder.Visibility = Visibility.Collapsed; ToastBorder.Opacity = 1; };
+                            outBoard.Begin();
+                        }
+                        catch { ToastBorder.Visibility = Visibility.Collapsed; ToastBorder.Opacity = 1; }
+                    };
                 }
                 toastTimer.Stop();
                 toastTimer.Start();
@@ -91,7 +126,7 @@ public sealed partial class MainWindow : Window
     private string WebViewProfilePath => privateMode ? Path.Combine(appDataPath, "Private", GetHashCode().ToString("X")) : profilePath;
     public new static MainWindow Current { get; private set; }
     internal bool AllowGlobalUserScripts => preferences.AllowGlobalUserScripts;
-    private sealed class BookmarkItem { public string Title { get; set; } public string Url { get; set; } }
+    private sealed class BookmarkItem { public string Title { get; set; } public string Url { get; set; } public string Folder { get; set; } = ""; }
     private sealed class HistoryItem { public string Title { get; set; } public string Url { get; set; } public DateTime Visited { get; set; } }
     private sealed class ShortcutDefinition
     {
@@ -133,7 +168,7 @@ public sealed partial class MainWindow : Window
         public Dictionary<string, double> SiteZoom { get; set; } = new();
         public bool AskDownloadLocation { get; set; } = true;
         public string DownloadFolder { get; set; } = "";
-        public string UpdateSource { get; set; } = "github";
+        public string UpdateSource { get; set; } = "gitcode";
         public string UpdateFrequency { get; set; } = "monthly";
         public DateTime? LastUpdateCheckUtc { get; set; }
         public string StartupMode { get; set; } = "homepage";
@@ -147,6 +182,7 @@ public sealed partial class MainWindow : Window
         public string AiEndpoint { get; set; } = "";
         public string AiApiKey { get; set; } = "";
         public string AiModel { get; set; } = "gpt-4o-mini";
+        public int UsageLimitMinutes { get; set; }
     }
     private sealed class ExtensionRecord
     {
@@ -217,6 +253,7 @@ public sealed partial class MainWindow : Window
         public Microsoft.UI.Xaml.Controls.TabViewItem Item { get; set; }
         public Chaoguang.Desktop.Cef.CefWebView View { get; set; }
         public string ContainerId { get; set; }
+        public string GroupId { get; set; }
         public CoreWebView2Environment Env { get; set; }
     }
 
@@ -302,13 +339,22 @@ public sealed partial class MainWindow : Window
         privateMode = isPrivate;
         detachedTabUrl = detachedUrl;
         InitializeComponent();
-        try { TitleLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-32x32.png"))); } catch { }
+        try
+        {
+            var logoUri = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-32x32.png"));
+            TitleLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(logoUri);
+            LoadingLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "favicon-set", "favicon-64x64.png")));
+        } catch { }
         Title = isPrivate ? "晁光高速浏览器 Chaoguang High Speed Browser（隐私窗口）" : "晁光高速浏览器 Chaoguang High Speed Browser";
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
+        // 提前应用已保存的主题，避免首帧按系统主题绘制后再切换造成的深色/浅色闪烁。
+        LoadPreferences();
+        SetAppTheme(preferences.Theme);
         ApplyOpaqueTitleBarChrome();
         ApplyPrivateModeChrome();
         DownloadManager.DownloadFinished += OnDownloadFinished;
+        StartUsageTracking();
         Current = this;
         Address.Loaded += Address_Loaded;
         Address.TextChanged += Address_TextChanged;
@@ -317,6 +363,7 @@ public sealed partial class MainWindow : Window
         RootGrid.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(MainWindow_KeyDown), true);
         Closed += (_, _) =>
         {
+            StopUsageTracking();
             DownloadManager.DownloadFinished -= OnDownloadFinished;
             if (!privateMode)
             {
@@ -364,18 +411,20 @@ public sealed partial class MainWindow : Window
             if (privateMode) { CreateTab(string.IsNullOrWhiteSpace(detachedTabUrl) ? NewTabUrl : detachedTabUrl); return; }
             await LoadBrowserDataAsync();
             ApplyPreferences();
+            RefreshCefExtensionSnapshots();
             if (!preferences.WizardCompleted) await ShowSetupWizardAsync();
             bool recovered = false;
             if (uncleanExit) recovered = await PromptRecoverSessionAsync();
             if (!recovered && preferences.StartupMode == "restore") await RestoreSessionAsync();
             if (Tabs.TabItems.Count == 0) CreateTab(string.IsNullOrWhiteSpace(detachedTabUrl) ? preferences.Homepage : detachedTabUrl);
+            RebuildTabStrip();
+            ShowActiveTab(); // 尽早呈现 CEF 宿主并收起启动占位层，不等扩展后台与更新检查。
             CefExtensionRuntime.ActionStateChanged += OnCefExtensionActionStateChanged;
             CefExtensionRuntime.NotificationRequested += OnCefExtensionNotificationRequested;
             CefExtensionRuntime.NotificationCleared += OnCefExtensionNotificationCleared;
             CefExtensionRuntime.OpenOptionsPageRequested += OnCefExtensionOpenOptionsPageRequested;
             CefExtensionRuntime.PermissionRequestRequested += OnCefExtensionPermissionRequest;
             CefExtensionRuntime.StartBackgrounds();
-            ShowActiveTab();
             SaveSession();
             _ = RunAutomaticUpdateCheckAsync();
         }
@@ -396,11 +445,14 @@ public sealed partial class MainWindow : Window
                 string url = saved.TryGetProperty("url", out var address) ? address.GetString() : "about:blank";
                 string title = saved.TryGetProperty("title", out var caption) ? caption.GetString() : "新标签页";
                 bool pinned = saved.TryGetProperty("pinned", out var isPinned) && isPinned.GetBoolean();
+                string groupId = saved.TryGetProperty("group", out var groupProp) ? groupProp.GetString() : null;
                 var tab = CreateTab(url ?? "about:blank", false);
                 tab.Title = string.IsNullOrWhiteSpace(title) ? "新标签页" : title;
                 tab.Item.Header = tab.Title;
                 tab.Pinned = pinned;
                 tab.Item.IsClosable = !pinned;
+                tab.GroupId = FindTabGroup(groupId)?.Id;
+                ApplyTabGroupVisual(tab);
             }
             if (Tabs.TabItems.Count > 0) Tabs.SelectedIndex = Math.Clamp(selected, 0, Tabs.TabItems.Count - 1);
         }
@@ -488,8 +540,63 @@ public sealed partial class MainWindow : Window
                 return;
             }
             string display = info.RawVersion?.TrimStart('v', 'V') ?? info.Version.ToString();
-            string body = "您有更新的版本 v" + display + " 需要更新吗？" + (string.IsNullOrWhiteSpace(info.Notes) ? "" : "\n\n" + info.Notes);
-            var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "发现新版本", Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap, MaxWidth = 460 }, PrimaryButtonText = "更新", CloseButtonText = "稍后", DefaultButton = ContentDialogButton.Primary };
+            string notes = string.IsNullOrWhiteSpace(info.Notes) ? "" : info.Notes.Trim();
+            var updatePanel = new StackPanel { Spacing = 10, MinWidth = 460, MaxWidth = 520 };
+            updatePanel.Children.Add(new TextBlock
+            {
+                Text = "您有更新的版本 v" + display + " 需要更新吗？",
+                FontSize = 15,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            });
+            if (notes.Length > 0)
+            {
+                updatePanel.Children.Add(new TextBlock
+                {
+                    Text = "新功能日志（可向下滚动查看完整内容）",
+                    FontSize = 12,
+                    Opacity = 0.75,
+                    TextWrapping = TextWrapping.Wrap
+                });
+                double notesMaxHeight = Math.Min(360, Math.Max(120, RootGrid.ActualHeight - 340));
+                var notesBox = new Border
+                {
+                    Child = new ScrollViewer
+                    {
+                        Content = new TextBlock
+                        {
+                            Text = notes,
+                            TextWrapping = TextWrapping.Wrap,
+                            FontSize = 13,
+                            LineHeight = 20
+                        },
+                        MaxHeight = notesMaxHeight,
+                        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+                    },
+                    Background = ResolveThemeBrush("ControlFillColorDefaultBrush",
+                        new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 250, 250, 252))),
+                    BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush",
+                        new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 8, 10, 8)
+                };
+                updatePanel.Children.Add(notesBox);
+            }
+            else
+            {
+                updatePanel.Children.Add(new TextBlock
+                {
+                    Text = "该版本暂未提供详细更新日志，可前往发布页查看。",
+                    FontSize = 12,
+                    Opacity = 0.75,
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+            var dialog = MakeDialog("发现新版本", updatePanel, 560, 520,
+                primaryText: "更新", closeText: "稍后", scrollable: false);
+            dialog.DefaultButton = ContentDialogButton.Primary;
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) { AppLog.Write("UPDATE", "用户暂不更新 v" + display); return; }
             if (string.IsNullOrWhiteSpace(info.Url))
             {
@@ -712,13 +819,30 @@ public sealed partial class MainWindow : Window
         root.Children.Add(ossLead);
         foreach (var item in new[] { "Chromium（浏览器内核，BSD 许可）", "CefSharp / Chromium Embedded Framework（BSD 许可）", "Windows App SDK / WinUI 3（MIT 许可）", ".NET 8（MIT 许可）", "QRCoder（MIT 许可）" })
             root.Children.Add(new TextBlock { Text = "• " + item, FontSize = 12, Opacity = 0.85 });
+        var liquidGlassRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        liquidGlassRow.Children.Add(new TextBlock { Text = "• Liquid Glass（MIT 许可）：", FontSize = 12, Opacity = 0.85, VerticalAlignment = VerticalAlignment.Center });
+        liquidGlassRow.Children.Add(AboutLink("https://github.com/bilalgursen/liquid-glass", "https://github.com/bilalgursen/liquid-glass"));
+        root.Children.Add(liquidGlassRow);
         root.Children.Add(AboutSection("使用条款"));
         root.Children.Add(AboutLink("使用条款（TermsOfUse.html）", "https://blog.medicalstu.cn/TermsOfUse.html"));
         root.Children.Add(AboutSection("隐私条款"));
         root.Children.Add(AboutLink("隐私政策（PrivacyPolicy.html）", "https://blog.medicalstu.cn/PrivacyPolicy.html"));
         root.Children.Add(AboutSection("特别说明"));
         root.Children.Add(new TextBlock { Text = "本项目部分使用 AI 辅助开发。", FontSize = 12, Opacity = 0.85, TextWrapping = TextWrapping.Wrap });
-        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "关于我们", Content = new ScrollViewer { Content = root, MaxHeight = 600 }, CloseButtonText = "关闭" };
+        double aboutMaxHeight = Math.Min(600, Math.Max(240, RootGrid.ActualHeight - 200));
+        var dialog = new ContentDialog
+        {
+            XamlRoot = PageArea.XamlRoot,
+            Title = "关于我们",
+            Content = new ScrollViewer
+            {
+                Content = root,
+                MaxHeight = aboutMaxHeight,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            },
+            CloseButtonText = "关闭"
+        };
         await dialog.ShowAsync();
     }
 
@@ -753,11 +877,14 @@ public sealed partial class MainWindow : Window
         try
         {
             await DownloadManager.LoadAsync();
+            UsageStatsStore.Initialize(Path.Combine(appDataPath, "usage-stats.json"));
+            await LoadTabGroupsAsync();
             LoadPreferences();
             string bookmarkFile = Path.Combine(appDataPath, "bookmarks.json");
             string historyFile = Path.Combine(appDataPath, "history.json");
             if (File.Exists(bookmarkFile))
                 bookmarks.AddRange((JsonSerializer.Deserialize<List<BookmarkItem>>(await File.ReadAllTextAsync(bookmarkFile)) ?? new()).Where(IsValidBookmark));
+            await LoadBookmarkFoldersAsync();
             RefreshBookmarkBar();
             if (File.Exists(historyFile)) history.AddRange(JsonSerializer.Deserialize<List<HistoryItem>>(await File.ReadAllTextAsync(historyFile)) ?? new());
             string searchFile = Path.Combine(appDataPath, "search-history.json");
@@ -811,7 +938,7 @@ public sealed partial class MainWindow : Window
         if (preferences.DownloadFolder == null) preferences.DownloadFolder = "";
         if (preferences.FontSize < 0 || preferences.FontSize > 3) preferences.FontSize = 1;
         if (preferences.CookiePolicy != "all" && preferences.CookiePolicy != "thirdparty") preferences.CookiePolicy = "none";
-        if (preferences.UpdateSource != "github" && preferences.UpdateSource != "gitee" && preferences.UpdateSource != "gitcode") preferences.UpdateSource = "github";
+        if (preferences.UpdateSource != "github" && preferences.UpdateSource != "gitee" && preferences.UpdateSource != "gitcode") preferences.UpdateSource = "gitcode";
         string[] frequencies = { "startup", "daily", "monthly", "quarterly", "never" };
         if (Array.IndexOf(frequencies, preferences.UpdateFrequency) < 0) preferences.UpdateFrequency = "monthly";
     }
@@ -850,6 +977,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            RefreshCefExtensionSnapshots();
             Directory.CreateDirectory(appDataPath);
             await dataWriteGate.WaitAsync();
             try
@@ -880,6 +1008,7 @@ public sealed partial class MainWindow : Window
         ErrorReporter.Enabled = preferences.ErrorReportUpload;
         ErrorReporter.Source = preferences.UpdateSource;
         ApplyFontSize();
+        try { if (Browser?.CoreWebView2 != null) WriteNewTabHtml(); } catch { }
     }
 
     private void ApplyLocalizedUi()
@@ -1003,6 +1132,9 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(url) || url == "about:blank") return;
         history.Insert(0, new HistoryItem { Title = string.IsNullOrWhiteSpace(title) ? url : title, Url = url, Visited = DateTime.Now });
         if (history.Count > 800) history.RemoveRange(800, history.Count - 800);
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https") && !string.IsNullOrWhiteSpace(uri.Host))
+            UsageStatsStore.RecordVisit(uri.Host);
+        Cef.CefExtensionRuntime.FireHistoryVisited(url, title);
         await SaveListAsync("history.json", history);
     }
 
@@ -1096,37 +1228,21 @@ public sealed partial class MainWindow : Window
         var panel = new StackPanel { Spacing = 8 };
         var titleBox = new TextBox { Header = "名称", Text = string.IsNullOrWhiteSpace(title) ? url : title };
         var urlBox = new TextBox { Header = "网址", Text = url, IsReadOnly = true };
-        panel.Children.Add(titleBox); panel.Children.Add(urlBox);
+        var folderCombo = BuildBookmarkFolderCombo("");
+        var newFolderBox = new TextBox { Header = "新文件夹名称（可用 / 表示多级）", PlaceholderText = "例如：工作/资料", Visibility = Visibility.Collapsed };
+        int newFolderIndex = folderCombo.Items.Count - 1;
+        folderCombo.SelectionChanged += (_, _) => newFolderBox.Visibility = folderCombo.SelectedIndex == newFolderIndex ? Visibility.Visible : Visibility.Collapsed;
+        panel.Children.Add(titleBox); panel.Children.Add(urlBox); panel.Children.Add(folderCombo); panel.Children.Add(newFolderBox);
         var dialog = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "添加到收藏夹", Content = panel, PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         if (string.IsNullOrWhiteSpace(titleBox.Text)) { Status.Text = "收藏名称不能为空。"; return; }
-        bookmarks.Insert(0, new BookmarkItem { Title = titleBox.Text.Trim(), Url = url });
-        await SaveListAsync("bookmarks.json", bookmarks);
-        RefreshBookmarkBar();
+        string folder = folderCombo.SelectedIndex == newFolderIndex
+            ? NormalizeBookmarkFolder(newFolderBox.Text)
+            : (folderCombo.SelectedIndex <= 0 ? "" : folderCombo.SelectedItem as string ?? "");
+        if (folderCombo.SelectedIndex == newFolderIndex && string.IsNullOrWhiteSpace(folder)) { Status.Text = "请输入新文件夹名称。"; return; }
+        bookmarks.Insert(0, new BookmarkItem { Title = titleBox.Text.Trim(), Url = url, Folder = folder });
+        await SaveBookmarksAsync();
         Status.Text = "已添加到收藏夹。";
-    }
-
-    private void ShowBookmarks()
-    {
-        var panel = new StackPanel { Spacing = 6, Padding = new Thickness(8) };
-        var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        var add = new Button { Content = "添加当前页" }; add.Click += Bookmark_Click;
-        var import = new Button { Content = "导入旧收藏" }; import.Click += ImportBookmarks_Click;
-        var export = new Button { Content = "导出收藏" }; export.Click += ExportBookmarks_Click;
-        toolbar.Children.Add(add); toolbar.Children.Add(import); toolbar.Children.Add(export); panel.Children.Add(toolbar);
-        var list = new ListView { ItemsSource = bookmarks, SelectionMode = ListViewSelectionMode.None, MaxHeight = 480 };
-        list.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Orientation='Horizontal' Spacing='8'><TextBlock Text='{Binding Title}' Width='250' TextTrimming='CharacterEllipsis'/><Button Content='打开' Tag='{Binding Url}'/><Button Content='删除' Tag='{Binding Url}'/></StackPanel></DataTemplate>");
-        list.ContainerContentChanging += (_, args) =>
-        {
-            if (args.InRecycleQueue || args.ItemContainer is not ListViewItem container || container.ContentTemplateRoot is not StackPanel row) return;
-            if (row.Children.Count < 3) return;
-            var open = row.Children[1] as Button; var delete = row.Children[2] as Button;
-            open.Click += (_, _) => CreateTab(open.Tag as string);
-            delete.Click += async (_, _) => { bookmarks.RemoveAll(item => item.Url == (delete.Tag as string)); await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); list.ItemsSource = null; list.ItemsSource = bookmarks; };
-        };
-        panel.Children.Add(list);
-        var dialog = new ContentDialog { XamlRoot = Tabs.XamlRoot, Title = "收藏夹", Content = panel, CloseButtonText = "关闭" };
-        _ = dialog.ShowAsync();
     }
 
     private async void ImportBookmarks_Click(object sender, RoutedEventArgs e)
@@ -1134,14 +1250,22 @@ public sealed partial class MainWindow : Window
         try
         {
             var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
-            picker.FileTypeFilter.Add(".txt"); picker.FileTypeFilter.Add(".json"); InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            picker.FileTypeFilter.Add(".html"); picker.FileTypeFilter.Add(".htm");
+            picker.FileTypeFilter.Add(".txt"); picker.FileTypeFilter.Add(".json");
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
             var file = await picker.PickSingleFileAsync(); if (file == null) return;
             string content = await File.ReadAllTextAsync(file.Path);
-            var imported = Path.GetExtension(file.Path).Equals(".json", StringComparison.OrdinalIgnoreCase)
-                ? JsonSerializer.Deserialize<List<BookmarkItem>>(content) ?? new()
-                : ParseLegacyBookmarks(content);
-            foreach (var item in imported.Where(IsValidBookmark)) if (!bookmarks.Any(old => old.Url == item.Url)) bookmarks.Add(item);
-            await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); Status.Text = "收藏导入完成。";
+            string ext = Path.GetExtension(file.Path).ToLowerInvariant();
+            var imported = ext == ".html" || ext == ".htm"
+                ? ParseNetscapeBookmarks(content)
+                : ext == ".json"
+                    ? JsonSerializer.Deserialize<List<BookmarkItem>>(content) ?? new()
+                    : ParseLegacyBookmarks(content);
+            int added = 0;
+            foreach (var item in imported.Where(IsValidBookmark))
+                if (!bookmarks.Any(old => old.Url == item.Url)) { bookmarks.Add(item); added++; }
+            await SaveBookmarksAsync();
+            Status.Text = "收藏导入完成，新增 " + added + " 条。";
         }
         catch (Exception ex) { await ShowMessageAsync("导入收藏失败", ex.Message); }
     }
@@ -1161,11 +1285,16 @@ public sealed partial class MainWindow : Window
         try
         {
             var picker = new FileSavePicker { SuggestedStartLocation = PickerLocationId.DocumentsLibrary, SuggestedFileName = "ChaoguangBookmarks" };
-            picker.FileTypeChoices.Add("JSON", new List<string> { ".json" }); picker.FileTypeChoices.Add("旧版 TXT", new List<string> { ".txt" });
+            picker.FileTypeChoices.Add("Chrome/Edge 书签 HTML", new List<string> { ".html" });
+            picker.FileTypeChoices.Add("JSON", new List<string> { ".json" });
+            picker.FileTypeChoices.Add("旧版 TXT", new List<string> { ".txt" });
             InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this)); var file = await picker.PickSaveFileAsync(); if (file == null) return;
-            string output = Path.GetExtension(file.Path).Equals(".txt", StringComparison.OrdinalIgnoreCase)
-                ? bookmarks.Count + Environment.NewLine + string.Join(Environment.NewLine, bookmarks.SelectMany(item => new[] { item.Title, item.Url }))
-                : JsonSerializer.Serialize(bookmarks, new JsonSerializerOptions { WriteIndented = true });
+            string ext = Path.GetExtension(file.Path).ToLowerInvariant();
+            string output = ext == ".html" || ext == ".htm"
+                ? BuildNetscapeBookmarks()
+                : ext == ".txt"
+                    ? bookmarks.Count + Environment.NewLine + string.Join(Environment.NewLine, bookmarks.SelectMany(item => new[] { item.Title, item.Url }))
+                    : JsonSerializer.Serialize(bookmarks, new JsonSerializerOptions { WriteIndented = true });
             await File.WriteAllTextAsync(file.Path, output); Status.Text = "收藏已导出。";
         }
         catch (Exception ex) { await ShowMessageAsync("导出收藏失败", ex.Message); }
@@ -1184,7 +1313,7 @@ public sealed partial class MainWindow : Window
         var clear = new MenuFlyoutItem { Text = "清除历史记录" };
         clear.Click += async (_, _) => { history.Clear(); await SaveListAsync("history.json", history); Status.Text = "历史记录已清除。"; };
         menu.Items.Add(clear);
-        menu.ShowAt((FrameworkElement)(sender ?? Tabs));
+        DispatcherQueue.TryEnqueue(() => { try { menu.ShowAt(Tabs); } catch { } });
     }
 
     private async void OpenFindDialog()
@@ -1246,7 +1375,7 @@ public sealed partial class MainWindow : Window
             menu.Items.Add(item);
         }
         Add("设置", "\uE713", (_, _) => ShowSettings());
-        Add("命令面板（Ctrl+K）", "", (_, _) => ShowCommandPalette());
+        Add("命令面板（Ctrl+K）", "\uE721", (_, _) => ShowCommandPalette());
         Add("新建标签页", "\uE710", (_, _) => CreateTab(NewTabUrl));
         Add("复制当前链接", "\uE8C8", (_, _) => { if (!string.IsNullOrWhiteSpace(Browser?.CoreWebView2?.Source)) { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(Browser.CoreWebView2.Source); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); Status.Text = "已复制当前链接。"; } });
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -1255,13 +1384,14 @@ public sealed partial class MainWindow : Window
         Add("收藏夹", "\uE8A4", (_, _) => ShowBookmarks());
         Add("网页查找", "\uE721", (_, _) => OpenFindDialog());
         Add("标签页搜索", "\uE71E", (_, _) => ShowTabSearch());
+        Add("管理标签页组…", "\uE7C1", (_, _) => _ = ShowManageTabGroupsAsync());
         Add("静音 / 取消静音当前标签", "\uE74F", (_, _) => ToggleMuteCurrentTab());
         Add("画中画", "\uE714", PictureInPicture_Click);
         Add("休眠全部后台标签", "\uE708", (_, _) => HibernateAllBackgroundTabs());
         Add("唤醒全部已休眠标签", "\uE72C", (_, _) => WakeAllHibernatedTabs());
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("阅读模式", "\uE736", ReadingMode_Click);
-        Add("翻译选中文本 / 朗读", "", (_, _) => _ = TranslateSelectionAsync());
+        Add("翻译选中文本 / 朗读", "\uE775", (_, _) => _ = TranslateSelectionAsync());
         Add("网页截图", "\uE871", Screenshot_Click);
         Add("打印预览", "\uE8A5", PrintPreview_Click);
         Add("保存 PDF", "\uE74E", SavePdf_Click);
@@ -1276,7 +1406,8 @@ public sealed partial class MainWindow : Window
         Add("导入 CRX 扩展…", "\uE8B5", (_, _) => _ = ImportCrxAsync());
         Add("管理已安装扩展…", "\uE7B8", (_, _) => _ = ShowExtensionsAsync());
         Add("打开隐私窗口", "\uE727", (_, _) => CreatePrivateWindow());
-        Add("隐私与站点数据", "", (_, _) => _ = ShowPrivacyDashboardAsync());
+        Add("隐私与站点数据", "\uE727", (_, _) => _ = ShowPrivacyDashboardAsync());
+        Add("上网时长统计", "\uE9D9", (_, _) => _ = ShowUsageStatsAsync());
         Add("站点权限管理…", "\uE72E", (_, _) => _ = ShowPermissionManagerAsync());
         Add("AI 侧边助手", "\uE99A", (_, _) => ShowAiSidebar());
         Add("多线程下载（新建任务）", "\uE896", ParallelDownload_Click);
@@ -1285,14 +1416,14 @@ public sealed partial class MainWindow : Window
         Add("截图标注 / OCR", "\uE70F", (_, _) => _ = AnnotateScreenshotAsync());
         menu.Items.Add(BuildSyncMenu());
         menu.Items.Add(BuildContainerMenu());
-        var vaultAudit = new MenuFlyoutItem { Text = "验证器（TOTP）与安全审计…" };
+        var vaultAudit = new MenuFlyoutItem { Text = "验证器（TOTP）与安全审计…", Icon = MenuIcon("\uE72E") };
         vaultAudit.Click += (_, _) => _ = ShowTotpAuditAsync();
         menu.Items.Add(vaultAudit);
         var extras = new MenuFlyoutSubItem { Text = "更多工具", Icon = MenuIcon("\uE712") };
-        var snap = new MenuFlyoutItem { Text = "网页快照（HTML）" }; snap.Click += (_, _) => _ = SavePageSnapshotAsync();
-        var pdf = new MenuFlyoutItem { Text = "导出当前页 PDF" }; pdf.Click += (_, _) => _ = ExportCurrentPagePdfAsync();
-        var qa = new MenuFlyoutItem { Text = "本地知识库问答…" }; qa.Click += (_, _) => _ = ReadLaterAskAiAsync();
-        var us = new MenuFlyoutItem { Text = "用户脚本与网址改写…" }; us.Click += (_, _) => _ = ShowUserscriptsAsync();
+        var snap = new MenuFlyoutItem { Text = "网页快照（HTML）", Icon = MenuIcon("\uE71E") }; snap.Click += (_, _) => _ = SavePageSnapshotAsync();
+        var pdf = new MenuFlyoutItem { Text = "导出当前页 PDF", Icon = MenuIcon("\uE74E") }; pdf.Click += (_, _) => _ = ExportCurrentPagePdfAsync();
+        var qa = new MenuFlyoutItem { Text = "本地知识库问答…", Icon = MenuIcon("\uE99A") }; qa.Click += (_, _) => _ = ReadLaterAskAiAsync();
+        var us = new MenuFlyoutItem { Text = "用户脚本与网址改写…", Icon = MenuIcon("\uE8A5") }; us.Click += (_, _) => _ = ShowUserscriptsAsync();
         extras.Items.Add(snap); extras.Items.Add(pdf); extras.Items.Add(qa); extras.Items.Add(us);
         menu.Items.Add(extras);
         if (browserTabs.Count > 1)
@@ -1378,7 +1509,7 @@ public sealed partial class MainWindow : Window
             await dataWriteGate.WaitAsync();
             try
             {
-                var tabs = browserTabs.Select((tab, order) => new { url = tab.View?.CoreWebView2?.Source ?? tab.Url, title = tab.View?.CoreWebView2?.DocumentTitle ?? tab.Title, pinned = tab.Pinned, order }).ToArray();
+                var tabs = browserTabs.Select((tab, order) => new { url = tab.View?.CoreWebView2?.Source ?? tab.Url, title = tab.View?.CoreWebView2?.DocumentTitle ?? tab.Title, pinned = tab.Pinned, group = tab.GroupId, order }).ToArray();
                 var payload = JsonSerializer.Serialize(new { tabs, selectedIndex = Tabs?.SelectedIndex ?? 0 });
                 string path = Path.Combine(appDataPath, "tab-session.json");
                 string temporary = path + ".tmp";
@@ -1578,13 +1709,14 @@ public sealed partial class MainWindow : Window
             WirePageFeatures(tab, core);
             core.ServerCertificateErrorDetected += (_, args) => { args.Action = CoreWebView2ServerCertificateErrorAction.Cancel; ProtectionStats.Increment(ProtectionStats.Kind.Warning); Status.Text = "证书验证失败，已阻止连接。"; };
             core.DownloadStarting += DownloadManager.Starting;
+            // 先提交首页导航，内置 CRX 解包与扩展注册在其后执行，避免首页白等扩展初始化完成。
+            if (tab.Url != "about:blank") core.Navigate(Uri.TryCreate(tab.Url, UriKind.Absolute, out var tabUri) && (tabUri.Scheme == "http" || tabUri.Scheme == "https" || tabUri.Scheme == "chrome-extension") ? tab.Url : Resolve(tab.Url));
             if (!privateMode && !extensionBarSeeded)
             {
                 extensionBarSeeded = true;
                 await EnsureBuiltInExtensionAsync(core);
                 await RefreshExtensionUiAsync(core);
             }
-            if (tab.Url != "about:blank") core.Navigate(Uri.TryCreate(tab.Url, UriKind.Absolute, out var tabUri) && (tabUri.Scheme == "http" || tabUri.Scheme == "https" || tabUri.Scheme == "chrome-extension") ? tab.Url : Resolve(tab.Url));
             if ((Tabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem) == tab.Item &&
                 (string.IsNullOrEmpty(Address.Text) || Address.Text == "about:blank") &&
                 !string.IsNullOrWhiteSpace(core.Source) && core.Source != "about:blank")
@@ -1601,16 +1733,18 @@ public sealed partial class MainWindow : Window
         var duplicate = new MenuFlyoutItem { Text = "复制标签" };
         duplicate.Click += (_, _) => CreateTab(tab.View?.CoreWebView2?.Source ?? tab.Url);
         var moveContainer = new MenuFlyoutSubItem { Text = "移动到容器", Icon = MenuIcon("\uE7C8") };
+        var tabGroup = new MenuFlyoutSubItem { Text = "标签页组", Icon = MenuIcon("\uE7C1") };
         var closeRight = new MenuFlyoutItem { Text = "关闭右侧标签" };
         closeRight.Click += (_, _) => CloseRightTabs(tab);
         var reopen = new MenuFlyoutItem { Text = "重新打开已关闭标签" };
         reopen.Click += (_, _) => ReopenLastClosedTab();
-        menu.Items.Add(pin); menu.Items.Add(duplicate); menu.Items.Add(moveContainer); menu.Items.Add(closeRight); menu.Items.Add(reopen);
+        menu.Items.Add(pin); menu.Items.Add(duplicate); menu.Items.Add(moveContainer); menu.Items.Add(tabGroup); menu.Items.Add(closeRight); menu.Items.Add(reopen);
         menu.Opening += (_, _) =>
         {
             pin.Text = tab.Pinned ? "取消固定" : "固定标签";
             reopen.IsEnabled = closedTabs.Count > 0 || closedTabUrls.Count > 0;
             PopulateMoveToContainerSubmenu(moveContainer, tab);
+            PopulateTabGroupSubmenu(tabGroup, tab);
         };
         return menu;
     }
@@ -1641,9 +1775,9 @@ public sealed partial class MainWindow : Window
     }
     private void CloseRightTabs(BrowserTab tab)
     {
-        int position = Tabs.TabItems.IndexOf(tab.Item);
+        int position = browserTabs.IndexOf(tab);
         if (position < 0) return;
-        foreach (var other in browserTabs.Where(x => Tabs.TabItems.IndexOf(x.Item) > position && !x.Pinned).ToList()) RemoveTab(other);
+        foreach (var other in browserTabs.Where(x => browserTabs.IndexOf(x) > position && !x.Pinned).ToList()) RemoveTab(other);
         SaveSession();
     }
     private async void ReopenLastClosedTab()
@@ -1667,6 +1801,17 @@ public sealed partial class MainWindow : Window
     private void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         Trace("selection changed index=" + Tabs.SelectedIndex);
+        if (rebuildingTabStrip) return;
+        if (Tabs.SelectedItem is Microsoft.UI.Xaml.Controls.TabViewItem placeholderItem && !browserTabs.Any(t => ReferenceEquals(t.Item, placeholderItem)))
+        {
+            if (placeholderItem.Tag is TabGroupInfo placeholderGroup)
+            {
+                ExpandTabGroup(placeholderGroup.Id);
+                var first = browserTabs.FirstOrDefault(t => t.GroupId == placeholderGroup.Id);
+                if (first != null && Tabs.TabItems.Contains(first.Item)) Tabs.SelectedItem = first.Item;
+                return;
+            }
+        }
         if (Tabs.SelectedItem is Microsoft.UI.Xaml.Controls.TabViewItem selectedItem)
         {
             var selectedTab = browserTabs.FirstOrDefault(tab => tab.Item == selectedItem);
@@ -1822,20 +1967,66 @@ public sealed partial class MainWindow : Window
             manage.Click += (_, _) => ShowBookmarks();
             BookmarkBar.Children.Add(manage);
         }
-        foreach (var item in bookmarks.Take(40))
+        Button MakeBarButton(string label, string tip, Action onClick, Action onRemove = null, FrameworkElement visualContent = null)
         {
-            var button = new Button { Content = item.Title, Tag = item.Url, Padding = new Thickness(10, 4, 10, 4), FontSize = 12, CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
-            ToolTipService.SetToolTip(button, item.Url);
-            button.Click += (_, _) => CreateTab(item.Url);
+            var button = new Button { Content = visualContent ?? (object)label, Padding = new Thickness(10, 4, 10, 4), FontSize = 12, CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
+            var hoverBrush = ResolveThemeBrush("ControlFillColorSecondaryBrush", new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0xE6, 0xEA, 0xF2)));
+            button.PointerEntered += (_, _) => { try { if (button.IsEnabled) button.Background = hoverBrush; } catch { } };
+            button.PointerExited += (_, _) => { try { button.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); } catch { } };
+            ToolTipService.SetToolTip(button, tip);
+            button.Click += (_, _) => onClick();
+            if (onRemove != null)
+            {
+                var flyout = new MenuFlyout();
+                var remove = new MenuFlyoutItem { Text = "从书签栏移除" };
+                remove.Click += async (_, _) => { onRemove(); await SaveBookmarksAsync(); };
+                flyout.Items.Add(remove);
+                button.ContextFlyout = flyout;
+            }
+            return button;
+        }
+        foreach (var item in bookmarks.Where(b => string.IsNullOrWhiteSpace(NormalizeBookmarkFolder(b.Folder))).Take(40))
+        {
+            var initial = (item.Title ?? "").Trim();
+            var initialChar = initial.Length > 0 ? initial[..1].ToUpperInvariant() : "?";
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            content.Children.Add(new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(5),
+                Background = ResolveThemeBrush("AccentFillColorDefaultBrush", new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0x2F, 0x7B, 0xFF))),
+                Child = new TextBlock { Text = initialChar, FontSize = 10, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            });
+            content.Children.Add(new TextBlock { Text = item.Title, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            var barButton = MakeBarButton(item.Title, item.Url, () => CreateTab(item.Url), () => bookmarks.RemoveAll(b => b.Url == item.Url), content);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(barButton, item.Title);
+            BookmarkBar.Children.Add(barButton);
+        }
+        foreach (var folder in BookmarkFolders().Take(16))
+        {
+            var items = bookmarks.Where(b => NormalizeBookmarkFolder(b.Folder) == folder).Take(40).ToList();
             var flyout = new MenuFlyout();
-            var remove = new MenuFlyoutItem { Text = "从书签栏移除" };
-            remove.Click += async (_, _) => { bookmarks.RemoveAll(b => b.Url == item.Url); await SaveListAsync("bookmarks.json", bookmarks); RefreshBookmarkBar(); };
-            flyout.Items.Add(remove);
-            button.ContextFlyout = flyout;
-            BookmarkBar.Children.Add(button);
+            foreach (var item in items)
+            {
+                var mi = new MenuFlyoutItem { Text = item.Title };
+                ToolTipService.SetToolTip(mi, item.Url);
+                mi.Click += (_, _) => CreateTab(item.Url);
+                flyout.Items.Add(mi);
+            }
+            var folderName = folder.Split('/').Last();
+            var folderContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+            folderContent.Children.Add(MenuIcon("\uE8A7"));
+            folderContent.Children.Add(new TextBlock { Text = folderName, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            Button folderButton = null;
+            folderButton = MakeBarButton(folderName, "文件夹：" + folder + "（" + items.Count + " 条）", () => flyout.ShowAt(folderButton), visualContent: folderContent);
+            // 兼顾视觉去 emoji 化与既有 UIA 测试对书签栏文件夹名称的精确匹配。
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(folderButton, "📁 " + folderName);
+            folderButton.ContextFlyout = flyout;
+            BookmarkBar.Children.Add(folderButton);
         }
         // 没有收藏时整条收藏栏收回，不占用界面空间。
-        BookmarkBarScroller.Visibility = preferences.ShowBookmarks && bookmarks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateBookmarkBarVisibility();
     }
     private static bool IsSafeWebUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https") && !string.IsNullOrWhiteSpace(uri.Host);
 
@@ -1907,7 +2098,12 @@ public sealed partial class MainWindow : Window
         {
             using var client = new System.Net.Sockets.TcpClient();
             var connect = client.ConnectAsync(host, 443);
-            if (await Task.WhenAny(connect, Task.Delay(3000)) != connect) return "无法读取证书详情";
+            if (await Task.WhenAny(connect, Task.Delay(3000)) != connect)
+            {
+                // 超时后继续观察后台连接任务，避免 DNS 失败变成未观察异常写入崩溃日志。
+                _ = connect.ContinueWith(t => { _ = t.Exception; }, TaskScheduler.Default);
+                return "无法读取证书详情";
+            }
             await connect;
             using var ssl = new System.Net.Security.SslStream(client.GetStream(), false, (_, _, _, _) => true);
             await ssl.AuthenticateAsClientAsync(host);
@@ -2370,8 +2566,17 @@ public sealed partial class MainWindow : Window
             titleBar.ForegroundColor = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
             titleBar.ButtonForegroundColor = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
             RootGrid.Background = new SolidColorBrush(chromeColor);
+            if (LoadingPlaceholder != null)
+                LoadingPlaceholder.Background = new SolidColorBrush(dark
+                    ? Microsoft.UI.ColorHelper.FromArgb(255, 38, 42, 51)
+                    : Microsoft.UI.ColorHelper.FromArgb(255, 243, 245, 248));
         }
         catch (Exception ex) { Trace("标题栏配色不可用：" + ex.Message); }
+    }
+
+    internal void HideLoadingPlaceholder()
+    {
+        try { if (LoadingPlaceholder != null) LoadingPlaceholder.Visibility = Visibility.Collapsed; } catch { }
     }
 
     private void SetAppTheme(int theme)
@@ -2504,7 +2709,7 @@ public sealed partial class MainWindow : Window
         updateFrequency.SelectionChanged += async (_, _) => { preferences.UpdateFrequency = frequencyTags[Math.Max(0, updateFrequency.SelectedIndex)]; await SavePreferencesAsync(); };
         var checkUpdate = new Button { Content = "立即检查更新" };
         checkUpdate.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = CheckForUpdatesAsync(true)); };
-        var updateHint = new TextBlock { Text = "当前版本 v" + AppVersion + "。更新源为 GitHub / Gitee / GitCode 的官方 Release：发现新版本后自动下载，exe/msi 安装包在倒计时后自动安装并重启；若发布的是 zip 等压缩包，下载完成后会打开所在文件夹由您手动覆盖。仓库暂无 Release 或网络受限时会明确提示。", FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+        var updateHint = new TextBlock { Text = "当前版本 v" + AppVersion + "。更新包下载源默认为 GitCode，也可切换 GitHub / Gitee 的官方 Release：发现新版本后自动下载，exe/msi 安装包在倒计时后自动安装并重启；若发布的是 zip 等压缩包，下载完成后会打开所在文件夹由您手动覆盖。仓库暂无 Release 或网络受限时会明确提示。", FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
 
         var exportConfig = new Button { Content = "导出配置…" };
         exportConfig.Click += async (_, _) => { settingsDialog?.Hide(); RunAfterDialogCloses(() => _ = ExportConfigurationAsync()); };
@@ -2651,32 +2856,40 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(6)
         };
-        aboutNavButton.Click += async (_, _) =>
+        aboutNavButton.Click += (_, _) =>
         {
             try { settingsDialog?.Hide(); } catch { }
-            await ShowAboutAsync();
+            RunAfterDialogCloses(() => _ = ShowAboutAsync());
         };
         navItems.Children.Add(aboutNavButton);
 
-        var root = new Grid { MinWidth = 820, MinHeight = 560 };
+        // 左右分栏各自独立滚动：左侧分类导航固定，右侧内容区超长时单独滚动，避免两栏一起滑动；
+        // 高度随窗口自适应，避免小窗口下 ContentDialog 自带滚动条把整块内容一起滚动。
+        double settingsHeight = Math.Min(560, Math.Max(360, RootGrid.ActualHeight - 220));
+        var root = new Grid { MinWidth = 820, Height = settingsHeight, MaxHeight = 620 };
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         root.Children.Add(new Border
         {
-            Child = new ScrollViewer { Content = navItems, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
+            Child = new ScrollViewer
+            {
+                Content = navItems,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            },
             BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush", new SolidColorBrush(Microsoft.UI.Colors.LightGray)),
             BorderThickness = new Thickness(0, 0, 1, 0)
         });
-        Grid.SetColumn(contentHost, 1);
-        root.Children.Add(contentHost);
-
-        var dialog = new ContentDialog
+        var contentScroll = new ScrollViewer
         {
-            XamlRoot = PageArea.XamlRoot,
-            Title = "设置",
-            Content = new ScrollViewer { Content = root, MaxHeight = 620, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled },
-            CloseButtonText = "关闭"
+            Content = contentHost,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
+        Grid.SetColumn(contentScroll, 1);
+        root.Children.Add(contentScroll);
+
+        var dialog = MakeDialog("设置", root, 820, 620, scrollable: false);
         settingsDialog = dialog;
         BuildExtraSettings(extraPanel, settingsDialog);
         BuildAiSettings(aiPanel, settingsDialog);
@@ -2849,7 +3062,7 @@ public sealed partial class MainWindow : Window
         };
         var introVer = new TextBlock
         {
-            Text = AppVersion + "  ·  ANNUAL", FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Text = AppVersion + "  ·  " + AppInfo.Codename.ToUpperInvariant(), FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = new SolidColorBrush(cCyan), HorizontalAlignment = HorizontalAlignment.Center, CharacterSpacing = 180
         };
         var introTag = new TextBlock
@@ -2924,17 +3137,36 @@ public sealed partial class MainWindow : Window
         intro.Visibility = Visibility.Collapsed;
 
         // ---- 极简向导卡片 ----
+        var cardGlassBrush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(1, 1) };
+        cardGlassBrush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(240, 22, 42, 84), Offset = 0 });
+        cardGlassBrush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(238, 42, 34, 102), Offset = 1 });
+        var cardTransform = new TranslateTransform { Y = 18 };
         var card = new Border
         {
             Width = 520, MaxWidth = 620, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(16), Padding = new Thickness(28, 24, 28, 22),
-            Background = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(240, 22, 42, 84)),
+            Background = cardGlassBrush,
             BorderBrush = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(215, 104, 204, 255)),
             BorderThickness = new Thickness(1),
+            RenderTransform = cardTransform,
             Visibility = Visibility.Collapsed
         };
         var cardContent = new StackPanel { Spacing = 14 };
-        card.Child = cardContent;
+        var cardShell = new Grid();
+        cardShell.Children.Add(cardContent);
+        var cardSheen = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(1, 0) };
+        cardSheen.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(0, 255, 255, 255), Offset = 0 });
+        cardSheen.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(130, 255, 255, 255), Offset = 0.5 });
+        cardSheen.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(0, 255, 255, 255), Offset = 1 });
+        cardShell.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(20, 0, 20, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = cardSheen,
+            IsHitTestVisible = false
+        });
+        card.Child = cardShell;
         var cardAccentBrush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(1, 0) };
         cardAccentBrush.GradientStops.Add(new GradientStop { Color = Microsoft.UI.ColorHelper.FromArgb(0, 88, 236, 255), Offset = 0 });
         cardAccentBrush.GradientStops.Add(new GradientStop { Color = cCyan, Offset = 0.5 });
@@ -3024,7 +3256,7 @@ public sealed partial class MainWindow : Window
         void LocalizeWizard()
         {
             headline.Text = AppLanguage.T(stepTitles[currentStep]);
-            subline.Text = AppVersion + "  ·  ANNUAL  ·  " + (currentStep + 1) + " / " + steps.Count;
+            subline.Text = AppVersion + "  ·  " + AppInfo.Codename.ToUpperInvariant() + "  ·  " + (currentStep + 1) + " / " + steps.Count;
             SetWizardHeader(langCombo, AppLanguage.T("wizard.language.header"));
             langHint.Text = AppLanguage.T("wizard.language.hint");
             SetWizardHeader(homepageBox, AppLanguage.T("wizard.home.header"));
@@ -3062,7 +3294,29 @@ public sealed partial class MainWindow : Window
         {
             currentStep = Math.Clamp(index, 0, steps.Count - 1);
             for (int i = 0; i < steps.Count; i++) steps[i].Visibility = i == currentStep ? Visibility.Visible : Visibility.Collapsed;
-            body.Content = steps[currentStep];
+            var stepPanel = steps[currentStep];
+            body.Content = stepPanel;
+            try
+            {
+                var stepTransform = new TranslateTransform { Y = 12 };
+                stepPanel.RenderTransform = stepTransform;
+                stepPanel.Opacity = 0;
+                var stepBoard = new Storyboard();
+                AddTimeline(stepBoard, new DoubleAnimation
+                {
+                    From = 12, To = 0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(300)),
+                    EasingFunction = new BackEase { Amplitude = 0.3, EasingMode = EasingMode.EaseOut }
+                }, stepTransform, "Y");
+                AddTimeline(stepBoard, new DoubleAnimation
+                {
+                    From = 0, To = 1,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(220)),
+                    EnableDependentAnimation = true
+                }, stepPanel, "Opacity");
+                stepBoard.Begin();
+            }
+            catch { stepPanel.Opacity = 1; }
             for (int i = 0; i < dotViews.Count; i++)
                 dotViews[i].Background = new SolidColorBrush(i == currentStep ? cCyan : Microsoft.UI.ColorHelper.FromArgb(90, 130, 200, 255));
             backButton.Visibility = currentStep == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -3131,8 +3385,10 @@ public sealed partial class MainWindow : Window
         ShowStep(0);
         card.Opacity = 0;
         var cardFade = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(320)), EnableDependentAnimation = true };
+        var cardRise = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { From = 18, To = 0, Duration = new Duration(TimeSpan.FromMilliseconds(420)), EasingFunction = new Microsoft.UI.Xaml.Media.Animation.BackEase { Amplitude = 0.32, EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut } };
         var cardBoard = new Storyboard();
         AddTimeline(cardBoard, cardFade, card, "Opacity");
+        AddTimeline(cardBoard, cardRise, cardTransform, "Y");
         card.Loaded += (_, _) => { try { cardBoard.Begin(); } catch { card.Opacity = 1; } };
 
         await wizardDone.Task;
@@ -3179,7 +3435,9 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(row);
         }
         panel.Children.Add(new TextBlock { Text = "提示：网页内容获得焦点时，浏览器快捷键不会拦截网页自身的按键。", Opacity = 0.7, FontSize = 12, TextWrapping = TextWrapping.Wrap });
-        var dialog = new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "自定义键盘快捷键", Content = new ScrollViewer { Content = panel, MaxHeight = 480 }, PrimaryButtonText = "关闭", SecondaryButtonText = "全部恢复默认" };
+        var dialog = MakeDialog("自定义键盘快捷键",
+            new ScrollViewer { Content = panel, MaxHeight = 480 }, 560, 480,
+            primaryText: "关闭", secondaryText: "全部恢复默认", closeText: null);
         dialog.SecondaryButtonClick += async (_, args) =>
         {
             args.Cancel = true;
@@ -3269,7 +3527,7 @@ public sealed partial class MainWindow : Window
         var clear = new MenuFlyoutItem { Text = "清除搜索记录" };
         clear.Click += async (_, _) => { searchQueries.Clear(); await SaveListAsync("search-history.json", searchQueries); Status.Text = "搜索记录已清除。"; };
         menu.Items.Add(clear);
-        menu.ShowAt((FrameworkElement)(sender ?? Tabs));
+        menu.ShowAt(sender as FrameworkElement ?? Tabs);
     }
 
     private void NavigateAddress()
@@ -3289,6 +3547,26 @@ public sealed partial class MainWindow : Window
     private void Address_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; NavigateAddress(); }
+    }
+
+    private void Address_GotFocus(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            AddressBorder.BorderBrush = ResolveThemeBrush("AccentFillColorDefaultBrush",
+                new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 0x2F, 0x7B, 0xFF)));
+        }
+        catch { }
+    }
+
+    private void Address_LostFocus(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            AddressBorder.BorderBrush = ResolveThemeBrush("ControlStrokeColorDefaultBrush",
+                new SolidColorBrush(Microsoft.UI.Colors.LightGray));
+        }
+        catch { }
     }
 
     private async void PrintPreview_Click(object sender, RoutedEventArgs e) => await PrintAsync(CoreWebView2PrintDialogKind.Browser);
@@ -3500,7 +3778,7 @@ public sealed partial class MainWindow : Window
             var canonical = extension;
             await SavePreferencesAsync();
             await RefreshExtensionUiAsync();
-            await ShowMessageAsync("扩展已安装", $"{canonical.Name}\nID: {canonical.Id}\n扩展已随浏览器常驻；可在“扩展”面板固定到工具栏" + (string.IsNullOrEmpty(newTabPage) ? "。" : "，或设为新标签页。"));
+            await ShowMessageAsync("扩展已安装", $"{canonical.Name}\nID: {canonical.Id}\n扩展已随浏览器常驻并固定到工具栏" + (string.IsNullOrEmpty(newTabPage) ? "。" : "，或设为新标签页。"));
         }
         catch (Exception ex)
         {
@@ -3865,6 +4143,20 @@ public sealed partial class MainWindow : Window
 
     // ================= 扩展站点访问权限：以独立 Chromium 内核的扩展启停策略 + 站点权限规则实现真实可调 =================
     private readonly HashSet<string> tempClickGrantedExtensions = new();
+    private readonly object tempClickGrantsSync = new();
+
+    internal void GrantExtensionClickAccess(string extensionId, string domain)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId) || string.IsNullOrWhiteSpace(domain)) return;
+        lock (tempClickGrantsSync) tempClickGrantedExtensions.Add(extensionId + "|" + domain);
+        RefreshCefExtensionSnapshots();
+    }
+
+    internal bool HasExtensionClickGrant(string extensionId, string domain)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId) || string.IsNullOrWhiteSpace(domain)) return false;
+        lock (tempClickGrantsSync) return tempClickGrantedExtensions.Contains(extensionId + "|" + domain);
+    }
 
     private static readonly string[] TwoLevelTlds =
     {
@@ -3888,10 +4180,10 @@ public sealed partial class MainWindow : Window
     }
 
     private string ExtensionAccessMode(string extensionId) =>
-        preferences.ExtensionSiteAccess != null && preferences.ExtensionSiteAccess.TryGetValue(extensionId, out var mode) ? mode : "all";
+        extensionSiteAccessSnapshot.TryGetValue(extensionId, out var mode) ? mode : "all";
 
     private string ExtensionAllowedDomain(string extensionId) =>
-        preferences.ExtensionAllowedHosts != null && preferences.ExtensionAllowedHosts.TryGetValue(extensionId, out var host) ? host : "";
+        extensionAllowedHostsSnapshot.TryGetValue(extensionId, out var host) ? host : "";
 
     private async Task SetExtensionSiteAccessAsync(CoreWebView2BrowserExtension extension, string mode, string host)
     {
@@ -3917,7 +4209,7 @@ public sealed partial class MainWindow : Window
             {
                 "current" => !string.IsNullOrEmpty(allowedDomain) && currentDomain == allowedDomain,
                 "click" => !string.IsNullOrEmpty(allowedDomain) && currentDomain == allowedDomain &&
-                           tempClickGrantedExtensions.Contains(extension.Id + "|" + currentDomain),
+                           HasExtensionClickGrant(extension.Id, currentDomain),
                 _ => true
             };
             if (extension.IsEnabled != shouldEnable) await extension.EnableAsync(shouldEnable);
@@ -3959,7 +4251,7 @@ public sealed partial class MainWindow : Window
         string mode = ExtensionAccessMode(extension.Id);
         if (mode == "click" && !string.IsNullOrEmpty(domain))
         {
-            tempClickGrantedExtensions.Add(extension.Id + "|" + domain);
+            GrantExtensionClickAccess(extension.Id, domain);
             await ApplyExtensionSiteAccessAsync(extension);
         }
         else if (extension.IsEnabled && mode == "current" && !string.IsNullOrEmpty(domain) && domain == ExtensionAllowedDomain(extension.Id))
@@ -4634,7 +4926,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(addSite); panel.Children.Add(addUser); panel.Children.Add(passGrid); panel.Children.Add(addBtn);
         panel.Children.Add(new TextBlock { Text = "导入 / 导出 / 锁定", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
         panel.Children.Add(actions); panel.Children.Add(importCsv);
-        await new ContentDialog { XamlRoot = PageArea.XamlRoot, Title = "密码管理器", Content = new ScrollViewer { Content = panel, MaxHeight = 640 }, CloseButtonText = "关闭" }.ShowAsync();
+        await MakeDialog("密码管理器", new ScrollViewer { Content = panel, MaxHeight = 640 }, 520, 640).ShowAsync();
     }
 
     public async Task ShowMessageAsync(string title, string message)

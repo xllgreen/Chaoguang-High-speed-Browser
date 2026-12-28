@@ -7,8 +7,8 @@ namespace Chaoguang.Desktop;
 /// <summary>应用级常量，避免服务层与 UI 层相互依赖。</summary>
 internal static class AppInfo
 {
-    public const string Version = "2.0.1";
-    public const string Codename = "Annual";
+    public const string Version = "3.0.0";
+    public const string Codename = "lithium";
 }
 
 internal static class AppLog
